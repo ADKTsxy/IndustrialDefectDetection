@@ -102,7 +102,9 @@ def compare_files(raw, output, eye):
         print(f"Max reprojection error: {max(errors):.8f} px")
 
 
-def verify_dropout(root, category, ratios, seed):
+def verify_dropout(root, category, ratios, seed, include_mask=False):
+    if include_mask:
+        from protocol import mask_id
     args = (category, 224, str(root))
     baseline = TestDataset(*args)
     require(len(baseline) > 0, root, "empty test set")
@@ -112,6 +114,7 @@ def verify_dropout(root, category, ratios, seed):
     for i in range(len(baseline)):
         (rgb, xyz, depth), gt, label, path = baseline[i]
         valid = (xyz != 0).all(0)
+        require(bool(torch.isfinite(xyz).all()), path, "nonfinite test coordinates")
         n = int(valid.sum())
         require(bool(gt.any()) == bool(label), path, "empty or inconsistent resized label")
         for ds in variants:
@@ -123,9 +126,12 @@ def verify_dropout(root, category, ratios, seed):
                     and torch.equal(out, xyz.masked_fill(gone, 0))
                     and torch.equal(z, depth.masked_fill(gone, 0)), path, "unexpected dropout")
             kept = valid & ~gone
-            yield dict(category=category, sample=Path(path).relative_to(baseline.img_path).as_posix(),
+            row = dict(category=category, sample=Path(path).relative_to(baseline.img_path).as_posix(),
                        label=label, ratio=ds.dropout_ratio, seed=seed, valid=n, retained=int(kept.sum()),
                        gt_pixels=int(gt.sum()), gt_retained=int((gt[0].bool() & kept).sum()))
+            if include_mask:
+                row["mask_sha256"] = mask_id(kept)
+            yield row
 
 
 def main():

@@ -239,6 +239,52 @@ index 511905a91a2901ecc940a01d7b5d0492ed0c1bb2..da54b787632db275c7e94406096d8709
  
      data_loader = DataLoader(dataset=dataset, batch_size=1, shuffle=False, num_workers=1, drop_last=False,
                               pin_memory=True)
+diff --git a/feature_extractors/features.py b/feature_extractors/features.py
+index e34c87efc2686fa5535dbecaed34fb6cfdade7fb..f6f5115c7265c8b54ad259bf5c2273e5bdc84758 100644
+--- a/feature_extractors/features.py
++++ b/feature_extractors/features.py
+@@ -14,8 +14,6 @@ from sklearn.ensemble import IsolationForest
+ from sklearn.metrics import roc_auc_score
+ 
+ from timm.models.layers import DropPath, trunc_normal_
+-from pointnet2_ops import pointnet2_utils
+-from knn_cuda import KNN
+ 
+ from utils.utils import KNNGaussianBlur
+ from utils.utils import set_seeds
+@@ -23,7 +21,7 @@ from utils.au_pro_util import calculate_au_pro
+ 
+ from models.pointnet2_utils import interpolating_points
+ from models.feature_fusion import FeatureFusionBlock
+-from models.models import Model
++from models.models import Model, load_checkpoint
+ 
+ class Features(torch.nn.Module):
+ 
+@@ -34,6 +32,8 @@ class Features(torch.nn.Module):
+                                 device=self.device, 
+                                 rgb_backbone_name=args.rgb_backbone_name, 
+                                 xyz_backbone_name=args.xyz_backbone_name, 
++                                checkpoint_path=getattr(args, 'rgb_checkpoint', ''),
++                                point_checkpoint=getattr(args, 'point_checkpoint', None),
+                                 group_size = args.group_size, 
+                                 num_group=args.num_group
+                                 )
+@@ -82,9 +82,13 @@ class Features(torch.nn.Module):
+         if self.args.use_uff:
+             self.fusion = FeatureFusionBlock(1152, 768, mlp_ratio=4.)
+ 
+-            ckpt = torch.load(args.fusion_module_path)['model']
++            ckpt = load_checkpoint(args.fusion_module_path)['model']
+ 
+             incompatible = self.fusion.load_state_dict(ckpt, strict=False)
++            missing = [key for key in incompatible.missing_keys
++                       if not key.startswith(('rgb_head.', 'xyz_head.'))]
++            if missing:
++                raise ValueError(f"Missing UFF feature weights: {missing}")
+ 
+             print('[Fusion Block]', incompatible)
+ 
 diff --git a/m3dm_runner.py b/m3dm_runner.py
 index 1b62022da36d5ffa3acb548777ae455f9ce2dff6..6cbede2dd654ba3a69b51964c3034bf29c4a120e 100644
 --- a/m3dm_runner.py
@@ -257,7 +303,7 @@ index 1b62022da36d5ffa3acb548777ae455f9ce2dff6..6cbede2dd654ba3a69b51964c3034bf2
                      method.predict(sample, mask, label)
                      path_list.append(rgb_path)
 diff --git a/main.py b/main.py
-index 7610f7f2db2c6fd9eec023ce6d826a9f4a9c72e7..09eb55d7e8a42bf23794a28aa02eea9a1dbf9f50 100644
+index 7610f7f2db2c6fd9eec023ce6d826a9f4a9c72e7..8856dfe9f77774d24d559343d9a4084bec13a506 100644
 --- a/main.py
 +++ b/main.py
 @@ -1,10 +1,13 @@
@@ -283,6 +329,17 @@ index 7610f7f2db2c6fd9eec023ce6d826a9f4a9c72e7..09eb55d7e8a42bf23794a28aa02eea9a
      with open("results/image_rocauc_results.md", "a") as tf:
          tf.write(image_rocaucs_df.to_markdown(index=False))
      with open("results/pixel_rocauc_results.md", "a") as tf:
+@@ -55,8 +59,8 @@ def run_3d_ads(args):
+         tf.write(au_pros_df.to_markdown(index=False))
+ 
+ 
+-if __name__ == '__main__':
+-    parser = argparse.ArgumentParser(description='Process some integers.')
++def build_parser():
++    parser = argparse.ArgumentParser(description='M3DM anomaly detection')
+ 
+     parser.add_argument('--method_name', default='DINO+Point_MAE+Fusion', type=str, 
+                         choices=['DINO', 'Point_MAE', 'Fusion', 'DINO+Point_MAE', 'DINO+Point_MAE+Fusion', 'DINO+Point_MAE+add'],
 @@ -93,6 +97,10 @@ if __name__ == '__main__':
                          help='Dataset store path')
      parser.add_argument('--img_size', default=224, type=int,
@@ -294,13 +351,124 @@ index 7610f7f2db2c6fd9eec023ce6d826a9f4a9c72e7..09eb55d7e8a42bf23794a28aa02eea9a
      parser.add_argument('--xyz_s_lambda', default=1.0, type=float,
                          help='xyz_s_lambda')
      parser.add_argument('--xyz_smap_lambda', default=1.0, type=float,
-@@ -121,4 +129,6 @@ if __name__ == '__main__':
+@@ -120,5 +128,12 @@ if __name__ == '__main__':
+   
  
  
++    return parser
++
++
++if __name__ == '__main__':
++    parser = build_parser()
      args = parser.parse_args()
 +    if not 0 <= args.test_dropout_ratio <= 1:
 +        parser.error('--test-dropout-ratio must be in [0, 1]')
      run_3d_ads(args)
+diff --git a/models/models.py b/models/models.py
+index f893932cf7c16fa6dc63eb5cd5dc62a8959af0dd..780edc2c987c3e05d85a4eca06f417a1588a1a34 100644
+--- a/models/models.py
++++ b/models/models.py
+@@ -2,13 +2,21 @@ import torch
+ import torch.nn as nn
+ import timm
+ from timm.models.layers import DropPath, trunc_normal_
+-from pointnet2_ops import pointnet2_utils
+-from knn_cuda import KNN
++from argparse import Namespace
++from contextlib import nullcontext
++
++
++def load_checkpoint(path):
++    # Official training archives can contain an argparse.Namespace.
++    allow = getattr(torch.serialization, 'safe_globals', None)
++    with allow([Namespace]) if allow else nullcontext():
++        return torch.load(path, map_location='cpu', weights_only=True)
+ 
+ class Model(torch.nn.Module):
+ 
+     def __init__(self, device, rgb_backbone_name='vit_base_patch8_224_dino', out_indices=None, checkpoint_path='',
+-                 pool_last=False, xyz_backbone_name='Point_MAE', group_size=128, num_group=1024):
++                 pool_last=False, xyz_backbone_name='Point_MAE', group_size=128, num_group=1024,
++                 point_checkpoint=None):
+         super().__init__()
+         # 'vit_base_patch8_224_dino'
+         # Determine if to output features.
+@@ -19,14 +27,20 @@ class Model(torch.nn.Module):
+             kwargs.update({'out_indices': out_indices})
+ 
+         ## RGB backbone
+-        self.rgb_backbone = timm.create_model(model_name=rgb_backbone_name, pretrained=True, checkpoint_path=checkpoint_path,
+-                                          **kwargs)
++        if checkpoint_path:
++            self.rgb_backbone = timm.create_model(rgb_backbone_name, pretrained=False,
++                                                  num_classes=0, **kwargs)
++            weights = load_checkpoint(checkpoint_path)
++            self.rgb_backbone.load_state_dict(weights.get('state_dict', weights), strict=True)
++        else:
++            self.rgb_backbone = timm.create_model(model_name=rgb_backbone_name, pretrained=True,
++                                                  **kwargs)
+         
+         ## XYZ backbone
+         
+         if xyz_backbone_name=='Point_MAE':
+             self.xyz_backbone=PointTransformer(group_size=group_size, num_group=num_group)
+-            self.xyz_backbone.load_model_from_ckpt("checkpoints/pointmae_pretrain.pth")
++            self.xyz_backbone.load_model_from_ckpt(point_checkpoint or "checkpoints/pointmae_pretrain.pth")
+         elif xyz_backbone_name=='Point_Bert':
+             self.xyz_backbone=PointTransformer(group_size=group_size, num_group=num_group, encoder_dims=256)
+             self.xyz_backbone.load_model_from_pb_ckpt("checkpoints/Point-BERT.pth")
+@@ -62,6 +76,7 @@ def fps(data, number):
+         data B N 3
+         number int
+     '''
++    from pointnet2_ops import pointnet2_utils
+     fps_idx = pointnet2_utils.furthest_point_sample(data, number)
+     fps_data = pointnet2_utils.gather_operation(data.transpose(1, 2).contiguous(), fps_idx).transpose(1, 2).contiguous()
+     return fps_data, fps_idx
+@@ -71,7 +86,7 @@ class Group(nn.Module):
+         super().__init__()
+         self.num_group = num_group
+         self.group_size = group_size
+-        self.knn = KNN(k=self.group_size, transpose_mode=True)
++        self.knn = None
+ 
+     def forward(self, xyz):
+         '''
+@@ -84,6 +99,9 @@ class Group(nn.Module):
+         # fps the centers out
+         center, center_idx = fps(xyz.contiguous(), self.num_group)  # B G 3
+         # knn to get the neighborhood
++        if self.knn is None:
++            from knn_cuda import KNN
++            self.knn = KNN(k=self.group_size, transpose_mode=True)
+         _, idx = self.knn(xyz, center)  # B G M
+         assert idx.size(1) == self.num_group
+         assert idx.size(2) == self.group_size
+@@ -264,7 +282,7 @@ class PointTransformer(nn.Module):
+ 
+     def load_model_from_ckpt(self, bert_ckpt_path):
+         if bert_ckpt_path is not None:
+-            ckpt = torch.load(bert_ckpt_path)
++            ckpt = load_checkpoint(bert_ckpt_path)
+             base_ckpt = {k.replace("module.", ""): v for k, v in ckpt['base_model'].items()}
+ 
+             for k in list(base_ckpt.keys()):
+@@ -276,6 +294,8 @@ class PointTransformer(nn.Module):
+                     del base_ckpt[k]
+ 
+             incompatible = self.load_state_dict(base_ckpt, strict=False)
++            if incompatible.missing_keys:
++                raise ValueError(f"Missing Point-MAE backbone weights: {incompatible.missing_keys}")
+ 
+             #if incompatible.missing_keys:
+             #    print('missing_keys')
+@@ -358,4 +378,4 @@ class PointTransformer(nn.Module):
+             feature_list = [self.norm(x).transpose(-1, -2).contiguous() for x in feature_list]
+             x = torch.cat((feature_list[0],feature_list[1],feature_list[2]), dim=1) #1152
+             return x, center, ori_idx, center_idx
+-        
+\ No newline at end of file
++        
 diff --git a/requirements.txt b/requirements.txt
 index 3b1b03df6915bd9a107d1ec4f3f557a743ae377c..4e6642b84a15f602ebdfba52a35227f7dd0d3f94 100644
 --- a/requirements.txt

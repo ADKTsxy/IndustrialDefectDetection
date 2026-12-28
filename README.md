@@ -3,6 +3,8 @@
 复现 M3DM，并测试 RGB 保持完整、测试集 XYZ 随机缺失时的异常检测性能。
 目标数据集为 MVTec 3D-AD 和 Eyecandies。
 
+**运行入口**　见 [GPU_RUNBOOK.md](GPU_RUNBOOK.md)。目前在 bagel 和 CandyCane 上做过真实权重的 CPU 小规模联调，正式 CUDA 基线和随机丢点成绩待测。
+
 ## 首次使用
 
 在安装了 Git 和 Python 的环境中运行以下命令。恢复源码只需 Python 标准库。
@@ -76,7 +78,7 @@ python -B benchmark/check_dropout.py samples/eyecandies_preprocessed --category 
 
 加载器测试覆盖 4 张图、7 个丢点比例、3 个种子。100% 丢点只测输入边界。
 `benchmark/candycane_input_check.csv` 记录点数和邻域半径，不代表模型成绩。
-完整推理另需 CUDA 扩展、模型权重和完整数据集。
+原版点云算子需要 CUDA 扩展。正式单类评测需要该类完整训练和测试数据及三份权重，十类均值需要对应数据集的全部类别。
 
 ## 修改与同步
 
