@@ -1,0 +1,4 @@
+# Upstream has a mix of LF and CRLF. Preserve exact context for git apply.
+*.patch -text -whitespace
+*.py text eol=lf
+.gitmodules text eol=lf

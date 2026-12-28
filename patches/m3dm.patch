@@ -1,0 +1,972 @@
+diff --git a/README.md b/README.md
+index 015a85ab6eeb6c5d3ebe956ed8888a62032bc287..32b434d9cbbb55d10dd02d9a51af9f43bdb99424 100644
+--- a/README.md
++++ b/README.md
+@@ -19,7 +19,7 @@ We implement this repo with the following environment:
+ Install the other package via:
+ 
+ ``` bash
+-pip install -r requirement.txt
++pip install -r requirements.txt
+ # install knn_cuda
+ pip install --upgrade https://github.com/unlimblue/KNN_CUDA/releases/download/0.2/KNN_CUDA-0.2-py3-none-any.whl
+ # install pointnet2_ops_lib
+@@ -30,21 +30,39 @@ pip install "git+git://github.com/erikwijmans/Pointnet2_PyTorch.git#egg=pointnet
+ 
+ ### Dataset
+ 
+-- The `MVTec-3D AD` dataset can be download from the [Official Website of MVTec-3D AD](https://www.mvtec.com/company/research/datasets/mvtec-3d-ad). 
++- The `MVTec-3D AD` dataset can be download from the [Official Website of MVTec-3D AD](https://www.mvtec.com/research-teaching/datasets/mvtec-3d-ad).
+ 
+-- The `Eyecandies` dataset can be download from the [Official Website of Eyecandies](https://eyecan-ai.github.io/eyecandies/). 
++- The `Eyecandies` dataset can be download from the [Official Website of Eyecandies](https://eyecan-ai.github.io/eyecandies/download).
+ 
+-After download, put the dataset in `dataset` folder.
++After extracting the archives, put the class folders under `datasets/mvtec3d` and
++`datasets/eyecandies`. The Eyecandies input directory should contain
++`CandyCane/train/data` and `CandyCane/test_public/data`, for example.
+ 
+ ### Datapreprocess
+ 
+ 
+-To run the preprocessing 
++The preprocessing scripts can run in a CPU-only Python environment. Install
++`numpy`, `Pillow`, `tifffile`, `PyYAML`, and `open3d` for the two scripts.
++
+ ```bash
+-python utils/preprocessing.py datasets/mvtec3d/
++python utils/preprocessing.py datasets/mvtec3d --output-dir datasets/mvtec3d_preprocessed
++python utils/preprocessing.py datasets/mvtec3d_preprocessed --check-only
++python utils/preprocess_eyecandies.py --dataset_path datasets/eyecandies --target_dir datasets/eyecandies_preprocessed
+ ```
+ 
+-It may take a few hours to run the preprocessing. 
++Both converters require a new output directory. Add `--category bagel` or
++`--category CandyCane` to process just one class. Full-dataset processing can take hours.
++
++- **MVTec 3D-AD.** RANSAC removes the support plane, zero padding puts RGB,
++  XYZ, and GT on the same square grid, and DBSCAN keeps the largest foreground
++  cluster. `--check-only` checks file stems and spatial dimensions without
++  running Open3D. Ground-truth annotations receive the same padding.
++- **Eyecandies.** The converter de-normalizes the 16-bit depth using the YAML
++  bounds and back-projects each pixel using the camera pose and focal length.
++  It uses `image_4` for RGB and writes `train/good`, `val/good` when available,
++  and `test/good` or `test/bad` from `test_public`. The public test mask determines
++  the label and is stored as a single-channel binary PNG. `--keep-background`
++  produces metric world XYZ before M3DM's background removal and axis scaling.
+ 
+ ### Checkpoints
+ 
+@@ -69,6 +87,7 @@ Train and test the double lib version and save the feature for UFF training:
+ ```bash
+ mkdir -p datasets/patch_lib
+ python3 main.py \
++--dataset_path datasets/mvtec3d_preprocessed \
+ --method_name DINO+Point_MAE \
+ --memory_bank multiple \
+ --rgb_backbone_name vit_base_patch8_224_dino \
+@@ -91,6 +110,7 @@ Train and test the full setting with the following command:
+ 
+ ```bash
+ python3 main.py \
++--dataset_path datasets/mvtec3d_preprocessed \
+ --method_name DINO+Point_MAE+Fusion \
+ --use_uff \
+ --memory_bank multiple \
+@@ -101,6 +121,19 @@ python3 main.py \
+ 
+ Note: if you set `--method_name DINO` or `--method_name Point_MAE`, set `--memory_bank single` at the same time. 
+ 
++### Global test point dropout
++
++Set `--dataset_path` to a preprocessed dataset and add
++`--test-dropout-ratio 0.30 --test-dropout-seed 42` to the evaluation command.
++Use `--dataset_type eyecandies` when evaluating Eyecandies.
++The ratio defaults to zero for the baseline. In each test sample the loader
++samples `floor(ratio * N)` locations without replacement on the resized XYZ
++grid. `N` counts finite points with all three coordinates nonzero, matching the
++M3DM feature extractor. The selected positions are zeroed in XYZ and in its
++derived depth, while retaining the grid shape and RGB and GT pixel positions.
++With a seed, the selection is reproducible per sample across data-loader workers.
++Model evaluation requires at least `--group_size` surviving XYZ points per sample.
++
+ 
+ 
+ If you find this repository useful for your research, please use the following.
+diff --git a/dataset.py b/dataset.py
+index 511905a91a2901ecc940a01d7b5d0492ed0c1bb2..da54b787632db275c7e94406096d8709d1c700d3 100644
+--- a/dataset.py
++++ b/dataset.py
+@@ -1,11 +1,15 @@
+ import os
++from hashlib import blake2b
++from pathlib import Path
++
++import numpy as np
++import torch
+ from PIL import Image
+ from torchvision import transforms
+-import glob
+-from torch.utils.data import Dataset
+-from utils.mvtec3d_util import *
+-from torch.utils.data import DataLoader
+-import numpy as np
++from torch.utils.data import DataLoader, Dataset
++
++from utils.dataset_layout import paired_sample_paths
++from utils.mvtec3d_util import organized_pc_to_depth_map, read_tiff_organized_pc, resize_organized_pc
+ 
+ def eyecandies_classes():
+     return [
+@@ -75,16 +79,8 @@ class TrainDataset(BaseAnomalyDetectionDataset):
+         self.img_paths, self.labels = self.load_dataset()  # self.labels => good : 0, anomaly : 1
+ 
+     def load_dataset(self):
+-        img_tot_paths = []
+-        tot_labels = []
+-        rgb_paths = glob.glob(os.path.join(self.img_path, 'good', 'rgb') + "/*.png")
+-        tiff_paths = glob.glob(os.path.join(self.img_path, 'good', 'xyz') + "/*.tiff")
+-        rgb_paths.sort()
+-        tiff_paths.sort()
+-        sample_paths = list(zip(rgb_paths, tiff_paths))
+-        img_tot_paths.extend(sample_paths)
+-        tot_labels.extend([0] * len(sample_paths))
+-        return img_tot_paths, tot_labels
++        paths = [(str(rgb), str(xyz)) for rgb, xyz, _ in paired_sample_paths(Path(self.img_path) / 'good')]
++        return paths, [0] * len(paths)
+ 
+     def __len__(self):
+         return len(self.img_paths)
+@@ -118,32 +114,14 @@ class TestDataset(BaseAnomalyDetectionDataset):
+         img_tot_paths = []
+         gt_tot_paths = []
+         tot_labels = []
+-        defect_types = os.listdir(self.img_path)
+-
+-        for defect_type in defect_types:
+-            if defect_type == 'good':
+-                rgb_paths = glob.glob(os.path.join(self.img_path, defect_type, 'rgb') + "/*.png")
+-                tiff_paths = glob.glob(os.path.join(self.img_path, defect_type, 'xyz') + "/*.tiff")
+-                rgb_paths.sort()
+-                tiff_paths.sort()
+-                sample_paths = list(zip(rgb_paths, tiff_paths))
+-                img_tot_paths.extend(sample_paths)
+-                gt_tot_paths.extend([0] * len(sample_paths))
+-                tot_labels.extend([0] * len(sample_paths))
+-            else:
+-                rgb_paths = glob.glob(os.path.join(self.img_path, defect_type, 'rgb') + "/*.png")
+-                tiff_paths = glob.glob(os.path.join(self.img_path, defect_type, 'xyz') + "/*.tiff")
+-                gt_paths = glob.glob(os.path.join(self.img_path, defect_type, 'gt') + "/*.png")
+-                rgb_paths.sort()
+-                tiff_paths.sort()
+-                gt_paths.sort()
+-                sample_paths = list(zip(rgb_paths, tiff_paths))
+-
+-                img_tot_paths.extend(sample_paths)
+-                gt_tot_paths.extend(gt_paths)
+-                tot_labels.extend([1] * len(sample_paths))
+-
+-        assert len(img_tot_paths) == len(gt_tot_paths), "Something wrong with test and ground truth pair!"
++        for group in sorted(Path(self.img_path).iterdir()):
++            if not group.is_dir():
++                continue
++            anomaly = group.name != 'good'
++            for rgb, xyz, gt in paired_sample_paths(group, require_gt=anomaly):
++                img_tot_paths.append((str(rgb), str(xyz)))
++                gt_tot_paths.append(str(gt) if anomaly else 0)
++                tot_labels.append(int(anomaly))
+ 
+         return img_tot_paths, gt_tot_paths, tot_labels
+ 
+@@ -177,11 +155,59 @@ class TestDataset(BaseAnomalyDetectionDataset):
+         return (img, resized_organized_pc, resized_depth_map_3channel), gt[:1], label, rgb_path
+ 
+ 
++class GlobalDropoutTestDataset(TestDataset):
++    """Drop a uniform sample of model-visible XYZ points on each test grid."""
++
++    def __init__(self, class_name, img_size, dataset_path='datasets/eyecandies_preprocessed',
++                 dropout_ratio=0.0, seed=None):
++        if not 0 <= dropout_ratio <= 1:
++            raise ValueError('dropout_ratio must be in [0, 1]')
++        super().__init__(class_name, img_size, dataset_path)
++        self.dropout_ratio = dropout_ratio
++        self.seed = seed
++
++    def __getitem__(self, idx):
++        sample, gt, label, rgb_path = super().__getitem__(idx)
++        if self.dropout_ratio == 0:
++            return sample, gt, label, rgb_path
++
++        rgb, xyz, depth = sample
++        # Match M3DM's all-nonzero feature-extraction mask and exclude nonfinite values.
++        valid = ((xyz != 0) & torch.isfinite(xyz)).all(dim=0)
++        indices = torch.nonzero(valid.flatten(), as_tuple=True)[0].numpy()
++        count = int(self.dropout_ratio * indices.size)
++        if count == 0:
++            return sample, gt, label, rgb_path
++
++        sample_seed = None
++        if self.seed is not None:
++            relative_path = Path(rgb_path).relative_to(self.img_path).as_posix()
++            identity = f'{self.seed}/{self.cls}/{relative_path}'.encode('utf-8')
++            sample_seed = int.from_bytes(blake2b(identity, digest_size=16).digest(), 'little')
++        rng = np.random.default_rng(sample_seed)
++        dropped = torch.zeros_like(valid)
++        dropped.view(-1)[rng.choice(indices, size=count, replace=False)] = True
++
++        xyz = xyz.masked_fill(dropped, 0)
++        depth_dropout = dropped
++        if depth.shape[-2:] != dropped.shape:
++            depth_dropout = torch.nn.functional.interpolate(
++                dropped[None, None].float(), size=depth.shape[-2:], mode='nearest'
++            )[0, 0].bool()
++        depth = depth.masked_fill(depth_dropout, 0)
++        return (rgb, xyz, depth), gt, label, rgb_path
++
++
+ def get_data_loader(split, class_name, img_size, args):
+     if split in ['train']:
+         dataset = TrainDataset(class_name=class_name, img_size=img_size, dataset_path=args.dataset_path)
+     elif split in ['test']:
+-        dataset = TestDataset(class_name=class_name, img_size=img_size, dataset_path=args.dataset_path)
++        dropout_ratio = getattr(args, 'test_dropout_ratio', 0.0)
++        if dropout_ratio != 0:
++            dataset = GlobalDropoutTestDataset(class_name, img_size, args.dataset_path,
++                                               dropout_ratio, getattr(args, 'test_dropout_seed', None))
++        else:
++            dataset = TestDataset(class_name=class_name, img_size=img_size, dataset_path=args.dataset_path)
+ 
+     data_loader = DataLoader(dataset=dataset, batch_size=1, shuffle=False, num_workers=1, drop_last=False,
+                              pin_memory=True)
+diff --git a/m3dm_runner.py b/m3dm_runner.py
+index 1b62022da36d5ffa3acb548777ae455f9ce2dff6..6cbede2dd654ba3a69b51964c3034bf29c4a120e 100644
+--- a/m3dm_runner.py
++++ b/m3dm_runner.py
+@@ -80,6 +80,12 @@ class M3DM():
+         with torch.no_grad():
+         
+             for sample, mask, label, rgb_path in tqdm(test_loader, desc=f'Extracting test features for class {class_name}'):
++                if getattr(self.args, 'test_dropout_ratio', 0.0) > 0:
++                    xyz = sample[1]
++                    remaining = ((xyz != 0) & torch.isfinite(xyz)).all(dim=1).sum().item()
++                    if remaining < self.args.group_size:
++                        raise ValueError(f'{rgb_path[0]} has {remaining} valid XYZ points after dropout. '
++                                         f'Point Transformer requires at least {self.args.group_size}.')
+                 for method in self.methods.values():
+                     method.predict(sample, mask, label)
+                     path_list.append(rgb_path)
+diff --git a/main.py b/main.py
+index 7610f7f2db2c6fd9eec023ce6d826a9f4a9c72e7..09eb55d7e8a42bf23794a28aa02eea9a1dbf9f50 100644
+--- a/main.py
++++ b/main.py
+@@ -1,10 +1,13 @@
+ import argparse
+-from m3dm_runner import M3DM
++from pathlib import Path
++
+ from dataset import eyecandies_classes, mvtec3d_classes
+ import pandas as pd
+ 
+ 
+ def run_3d_ads(args):
++    from m3dm_runner import M3DM
++
+     if args.dataset_type=='eyecandies':
+         classes = eyecandies_classes()
+     elif args.dataset_type=='mvtec3d':
+@@ -47,6 +50,7 @@ def run_3d_ads(args):
+ 
+ 
+ 
++    Path('results').mkdir(exist_ok=True)
+     with open("results/image_rocauc_results.md", "a") as tf:
+         tf.write(image_rocaucs_df.to_markdown(index=False))
+     with open("results/pixel_rocauc_results.md", "a") as tf:
+@@ -93,6 +97,10 @@ if __name__ == '__main__':
+                         help='Dataset store path')
+     parser.add_argument('--img_size', default=224, type=int,
+                         help='Images size for model')
++    parser.add_argument('--test-dropout-ratio', default=0.0, type=float,
++                        help='Fraction in [0, 1] of valid test XYZ grid points to drop.')
++    parser.add_argument('--test-dropout-seed', type=int,
++                        help='Seed for reproducible, per-sample test XYZ dropout.')
+     parser.add_argument('--xyz_s_lambda', default=1.0, type=float,
+                         help='xyz_s_lambda')
+     parser.add_argument('--xyz_smap_lambda', default=1.0, type=float,
+@@ -121,4 +129,6 @@ if __name__ == '__main__':
+ 
+ 
+     args = parser.parse_args()
++    if not 0 <= args.test_dropout_ratio <= 1:
++        parser.error('--test-dropout-ratio must be in [0, 1]')
+     run_3d_ads(args)
+diff --git a/requirements.txt b/requirements.txt
+index 3b1b03df6915bd9a107d1ec4f3f557a743ae377c..4e6642b84a15f602ebdfba52a35227f7dd0d3f94 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -13,4 +13,4 @@ kornia
+ imageio
+ tensorboard
+ opencv-python
+-setuptools==59.5.0;
+\ No newline at end of file
++setuptools==59.5.0
+diff --git a/utils/dataset_layout.py b/utils/dataset_layout.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca4f9f134393589058f2288f9737622de3efd5f2
+--- /dev/null
++++ b/utils/dataset_layout.py
+@@ -0,0 +1,63 @@
++from contextlib import contextmanager
++from pathlib import Path
++from tempfile import TemporaryDirectory
++
++import numpy as np
++from PIL import Image
++import tifffile
++
++
++def paired_sample_paths(group_dir, require_gt=False):
++    """Pair modalities by sample ID within one class/split/defect directory."""
++    group_dir = Path(group_dir)
++    rgb = {path.stem: path for path in (group_dir / 'rgb').glob('*.png')}
++    xyz = {path.stem: path for path in (group_dir / 'xyz').glob('*.tiff')}
++    gt = {path.stem: path for path in (group_dir / 'gt').glob('*.png')}
++    missing = {
++        'rgb': sorted((xyz.keys() | gt.keys()) - rgb.keys()),
++        'xyz': sorted((rgb.keys() | gt.keys()) - xyz.keys()),
++        'gt': sorted(rgb.keys() - gt.keys()) if require_gt else [],
++    }
++    problems = [f'missing {kind} for {ids[:5]}' for kind, ids in missing.items() if ids]
++    if problems:
++        raise ValueError(f'{group_dir}: {", ".join(problems)}')
++    return [(rgb[sample_id], xyz[sample_id], gt.get(sample_id)) for sample_id in sorted(rgb)]
++
++
++def read_image(path, mode=None):
++    with Image.open(path) as image:
++        return np.array(image.convert(mode) if mode else image)
++
++
++def check_aligned(rgb, xyz, gt, sample):
++    """Validate the shared pixel grid of the three on-disk modalities."""
++    if (rgb.ndim != 3 or rgb.shape[2] != 3 or xyz.shape != rgb.shape
++            or (gt is not None and gt.shape != rgb.shape[:2])):
++        raise ValueError(
++            f'{sample}: unaligned grids (RGB {rgb.shape}, XYZ {xyz.shape}, '
++            f'GT {None if gt is None else gt.shape})'
++        )
++
++
++def write_sample(group_dir, sample_id, rgb, xyz, gt=None):
++    (group_dir / 'rgb').mkdir(parents=True, exist_ok=True)
++    (group_dir / 'xyz').mkdir(parents=True, exist_ok=True)
++    Image.fromarray(rgb).save(group_dir / 'rgb' / f'{sample_id}.png')
++    tifffile.imwrite(group_dir / 'xyz' / f'{sample_id}.tiff', xyz.astype(np.float32), photometric='rgb')
++    if gt is not None:
++        (group_dir / 'gt').mkdir(exist_ok=True)
++        Image.fromarray(gt).save(group_dir / 'gt' / f'{sample_id}.png')
++
++
++@contextmanager
++def dataset_output(source, target):
++    source, target = Path(source).resolve(), Path(target).resolve()
++    if source == target or source in target.parents:
++        raise ValueError('Choose an output directory outside the raw dataset.')
++    if target.exists():
++        raise FileExistsError(f'Output directory already exists: {target}')
++    target.parent.mkdir(parents=True, exist_ok=True)
++    with TemporaryDirectory(prefix=f'.{target.name}-', dir=target.parent) as temporary:
++        staging = Path(temporary)
++        yield staging
++        staging.rename(target)
+diff --git a/utils/preprocess_eyecandies.py b/utils/preprocess_eyecandies.py
+index ebf9485a625f29aa2ae1a41a69f4ab4f82834605..4bbacf4b05fef06ac849970f8aa3c0224d1103b2 100644
+--- a/utils/preprocess_eyecandies.py
++++ b/utils/preprocess_eyecandies.py
+@@ -1,176 +1,134 @@
+-import os
+-from shutil import copyfile
+-import cv2
+-import numpy as np
+-import tifffile
+-import yaml
+-import imageio.v3 as iio
+-import math
+-import argparse
+-
+-# The same camera has been used for all the images
+-FOCAL_LENGTH = 711.11
+-
+-def load_and_convert_depth(depth_img, info_depth):
+-    with open(info_depth) as f:
+-        data = yaml.safe_load(f)
+-    mind, maxd = data["normalization"]["min"], data["normalization"]["max"]
+-
+-    dimg = iio.imread(depth_img)
+-    dimg = dimg.astype(np.float32)
+-    dimg = dimg / 65535.0 * (maxd - mind) + mind
+-    return dimg
+-
+-def depth_to_pointcloud(depth_img, info_depth, pose_txt, focal_length):
+-    # input depth map (in meters) --- cfr previous section
+-    depth_mt = load_and_convert_depth(depth_img, info_depth)
+-
+-    # input pose
+-    pose = np.loadtxt(pose_txt)
+-
+-    # camera intrinsics
+-    height, width = depth_mt.shape[:2]
+-    intrinsics_4x4 = np.array([
+-        [focal_length, 0, width / 2, 0],
+-        [0, focal_length, height / 2, 0],
+-        [0, 0, 1, 0],
+-        [0, 0, 0, 1]]
+-    )
+-
+-    # build the camera projection matrix
+-    camera_proj = intrinsics_4x4 @ pose
+-
+-    # build the (u, v, 1, 1/depth) vectors (non optimized version)
+-    camera_vectors = np.zeros((width * height, 4))
+-    count=0
+-    for j in range(height):
+-        for i in range(width):
+-            camera_vectors[count, :] = np.array([i, j, 1, 1/depth_mt[j, i]])
+-            count += 1
+-
+-    # invert and apply to each 4-vector
+-    hom_3d_pts= np.linalg.inv(camera_proj) @ camera_vectors.T
+-    # print(hom_3d_pts.shape)
+-    # remove the homogeneous coordinate
+-    pcd = depth_mt.reshape(-1, 1) * hom_3d_pts.T
+-    return pcd[:, :3]
+-
+-def remove_point_cloud_background(pc):
+-
+-    # The second dim is z
+-    dz =  pc[256,1] - pc[-256,1]
+-    dy =  pc[256,2] - pc[-256,2]
+-
+-    norm =  math.sqrt(dz**2 + dy**2)
+-    start_points = np.array([0, pc[-256, 1], pc[-256, 2]])
+-    cos_theta = dy / norm
+-    sin_theta = dz / norm
+-
+-    # Transform and rotation
+-    rotation_matrix = np.array([[1, 0, 0], [0, cos_theta, -sin_theta],[0, sin_theta, cos_theta]])
+-    processed_pc = (rotation_matrix @ (pc - start_points).T).T
+-
+-    # Remove background point
+-    for i in range(processed_pc.shape[0]):
+-        if processed_pc[i,1] > -0.02:
+-            processed_pc[i, :] = -start_points
+-        if processed_pc[i,2] > 1.8:
+-            processed_pc[i, :] = -start_points
+-        elif processed_pc[i,0] > 1 or processed_pc[i,0] < -1:
+-            processed_pc[i, :] = -start_points
+-
+-    processed_pc = (rotation_matrix.T @ processed_pc.T).T + start_points
+-
+-    index = [0, 2, 1]
+-    processed_pc = processed_pc[:,index]
+-    return processed_pc*[0.1, -0.1, 0.1]
+-
+-
+-if __name__ == '__main__':
+-
+-    parser = argparse.ArgumentParser(description='Process some integers.')
+-    parser.add_argument('--dataset_path', default='datasets/eyecandies', type=str, help="Original Eyecandies dataset path.")
+-    parser.add_argument('--target_dir', default='datasets/eyecandies_preprocessed', type=str, help="Processed Eyecandies dataset path")
+-    args = parser.parse_args()
+-    
+-    os.mkdir(args.target_dir)
+-    categories_list = os.listdir(args.dataset_path)
+-
+-    for category_dir in categories_list:
+-        category_root_path = os.path.join(args.dataset_path, category_dir)
+-
+-        category_train_path = os.path.join(category_root_path, '/train/data')
+-        category_test_path = os.path.join(category_root_path, '/test_public/data')
+-
+-        category_target_path = os.path.join(args.target_dir, category_dir)
+-        os.mkdir(category_target_path)
+-
+-        os.mkdir(os.path.join(category_target_path, 'train'))
+-        category_target_train_good_path = os.path.join(category_target_path, 'train/good')
+-        category_target_train_good_rgb_path = os.path.join(category_target_train_good_path, 'rgb')
+-        category_target_train_good_xyz_path = os.path.join(category_target_train_good_path, 'xyz')
+-        os.mkdir(category_target_train_good_path)
+-        os.mkdir(category_target_train_good_rgb_path)
+-        os.mkdir(category_target_train_good_xyz_path)
+-
+-        os.mkdir(os.path.join(category_target_path, 'test'))
+-        category_target_test_good_path = os.path.join(category_target_path, 'test/good')
+-        category_target_test_good_rgb_path = os.path.join(category_target_test_good_path, 'rgb')
+-        category_target_test_good_xyz_path = os.path.join(category_target_test_good_path, 'xyz')
+-        category_target_test_good_gt_path = os.path.join(category_target_test_good_path, 'gt')
+-        os.mkdir(category_target_test_good_path)
+-        os.mkdir(category_target_test_good_rgb_path)
+-        os.mkdir(category_target_test_good_xyz_path)
+-        os.mkdir(category_target_test_good_gt_path)
+-        category_target_test_bad_path = os.path.join(category_target_path, 'test/bad')
+-        category_target_test_bad_rgb_path = os.path.join(category_target_test_bad_path, 'rgb')
+-        category_target_test_bad_xyz_path = os.path.join(category_target_test_bad_path, 'xyz')
+-        category_target_test_bad_gt_path = os.path.join(category_target_test_bad_path, 'gt')
+-        os.mkdir(category_target_test_bad_path)
+-        os.mkdir(category_target_test_bad_rgb_path)
+-        os.mkdir(category_target_test_bad_xyz_path)
+-        os.mkdir(category_target_test_bad_gt_path)
+-
+-        category_train_files = os.listdir(category_train_path)
+-        num_train_files = len(category_train_files)//17
+-        for i in range(0, num_train_files):
+-            pc = depth_to_pointcloud(
+-                    os.path.join(category_train_path,str(i).zfill(3)+'_depth.png'),
+-                    os.path.join(category_train_path,str(i).zfill(3)+'_info_depth.yaml'),
+-                    os.path.join(category_train_path,str(i).zfill(3)+'_pose.txt'),
+-                    FOCAL_LENGTH,
+-                )
+-            pc = remove_point_cloud_background(pc)
+-            pc = pc.reshape(512,512,3)
+-            tifffile.imwrite(os.path.join(category_target_train_good_xyz_path, str(i).zfill(3)+'.tiff'), pc)
+-            copyfile(os.path.join(category_train_path,str(i).zfill(3)+'_image_4.png'),os.path.join(category_target_train_good_rgb_path, str(i).zfill(3)+'.png'))
+-            
+-        
+-        category_test_files = os.listdir(category_test_path)
+-        num_test_files = len(category_test_files)//17
+-        for i in range(0, num_test_files):
+-            mask = cv2.imread(os.path.join(category_test_path,str(i).zfill(2)+'_mask.png'))
+-            if np.any(mask):
+-                pc = depth_to_pointcloud(
+-                    os.path.join(category_test_path,str(i).zfill(2)+'_depth.png'),
+-                    os.path.join(category_test_path,str(i).zfill(2)+'_info_depth.yaml'),
+-                    os.path.join(category_test_path,str(i).zfill(2)+'_pose.txt'),
+-                    FOCAL_LENGTH,
+-                    )
+-                pc = remove_point_cloud_background(pc)
+-                pc = pc.reshape(512,512,3)
+-                tifffile.imwrite(os.path.join(category_target_test_bad_xyz_path, str(i).zfill(3)+'.tiff'), pc)
+-                cv2.imwrite(os.path.join(category_target_test_bad_gt_path, str(i).zfill(3)+'.png'), mask)
+-                copyfile(os.path.join(category_test_path,str(i).zfill(2)+'_image_4.png'),os.path.join(category_target_test_bad_rgb_path, str(i).zfill(3)+'.png'))
+-            else:
+-                pc = depth_to_pointcloud(
+-                    os.path.join(category_test_path,str(i).zfill(2)+'_depth.png'),
+-                    os.path.join(category_test_path,str(i).zfill(2)+'_info_depth.yaml'),
+-                    os.path.join(category_test_path,str(i).zfill(2)+'_pose.txt'),
+-                    FOCAL_LENGTH,
+-                    )
+-                pc = remove_point_cloud_background(pc)
+-                pc = pc.reshape(512,512,3)
+-                tifffile.imwrite(os.path.join(category_target_test_good_xyz_path, str(i).zfill(3)+'.tiff'), pc)
+-                cv2.imwrite(os.path.join(category_target_test_good_gt_path, str(i).zfill(3)+'.png'), mask)
+-                copyfile(os.path.join(category_test_path,str(i).zfill(2)+'_image_4.png'),os.path.join(category_target_test_good_rgb_path, str(i).zfill(3)+'.png'))
++import argparse
++from pathlib import Path
++
++import numpy as np
++import yaml
++
++if __package__:
++    from .dataset_layout import check_aligned, dataset_output, read_image, write_sample
++else:
++    from dataset_layout import check_aligned, dataset_output, read_image, write_sample
++
++
++FOCAL_LENGTH = 711.11
++
++
++def load_and_convert_depth(depth_img, info_depth):
++    with open(info_depth, encoding='utf-8') as stream:
++        bounds = yaml.safe_load(stream)['normalization']
++    minimum, maximum = float(bounds['min']), float(bounds['max'])
++    encoded = read_image(depth_img)
++    if (encoded.ndim != 2 or encoded.dtype.kind not in 'iu' or encoded.dtype.itemsize < 2
++            or encoded.min() < 0 or encoded.max() > 65535):
++        raise ValueError(f'{depth_img}: expected a 16-bit grayscale depth PNG')
++    if not np.isfinite([minimum, maximum]).all() or not 0 < minimum <= maximum:
++        raise ValueError(f'{info_depth}: invalid depth normalization bounds')
++    return encoded.astype(np.float32) / 65535.0 * (maximum - minimum) + minimum
++
++
++def depth_to_pointcloud(depth_img, info_depth, pose_txt, focal_length=FOCAL_LENGTH):
++    depth = load_and_convert_depth(depth_img, info_depth)
++    pose = np.loadtxt(pose_txt)
++    if (pose.shape != (4, 4) or not np.isfinite(pose).all()
++            or not np.allclose(pose[3], [0, 0, 0, 1])):
++        raise ValueError(f'{pose_txt}: expected a finite 4x4 affine camera pose')
++
++    # Equivalent to the official inv(K @ pose) projection on (u*d, v*d, d, 1).
++    height, width = depth.shape
++    v, u = np.ogrid[:height, :width]
++    camera_xyz = np.stack(((u - width / 2) * depth / focal_length,
++                           (v - height / 2) * depth / focal_length, depth), axis=-1)
++    try:
++        camera_to_world = np.linalg.inv(pose)
++    except np.linalg.LinAlgError as error:
++        raise ValueError(f'{pose_txt}: non-invertible camera pose') from error
++    return camera_xyz @ camera_to_world[:3, :3].T + camera_to_world[:3, 3]
++
++
++def remove_point_cloud_background(xyz):
++    # The top and bottom centre pixels are the reference positions used by M3DM.
++    middle = xyz.shape[1] // 2
++    first, last = xyz[0, middle], xyz[-1, middle]
++    delta_y, delta_z = first[1:] - last[1:]
++    length = np.hypot(delta_y, delta_z)
++    if length == 0:
++        raise ValueError('Coincident background reference points. Check the depth and pose.')
++    cosine, sine = delta_z / length, delta_y / length
++    relative = xyz - [0, last[1], last[2]]
++    aligned_y = cosine * relative[..., 1] - sine * relative[..., 2]
++    aligned_z = sine * relative[..., 1] + cosine * relative[..., 2]
++    background = (aligned_y > -0.02) | (aligned_z > 1.8) | (np.abs(relative[..., 0]) > 1)
++
++    # Match M3DM's axis convention and scale for the retained foreground.
++    result = xyz[..., [0, 2, 1]] * [0.1, -0.1, 0.1]
++    result[background] = 0
++    return result
++
++
++def process_split(raw_dir, target_dir, public_test, keep_background):
++    suffixes = ['depth.png', 'info_depth.yaml', 'pose.txt', 'image_4.png']
++    if public_test:
++        suffixes.append('mask.png')
++    sample_ids = set()
++    for suffix in suffixes:
++        sample_ids.update(path.name[:-(len(suffix) + 1)] for path in raw_dir.glob(f'*_{suffix}'))
++    if not sample_ids:
++        raise ValueError(f'No Eyecandies samples found under {raw_dir}')
++
++    for sample_id in sorted(sample_ids):
++        depth, info, pose, rgb_path = [raw_dir / f'{sample_id}_{suffix}' for suffix in suffixes[:4]]
++        xyz = depth_to_pointcloud(depth, info, pose)
++        rgb = read_image(rgb_path, 'RGB')
++        gt = read_image(raw_dir / f'{sample_id}_mask.png', 'L') if public_test else None
++        check_aligned(rgb, xyz, gt, depth)
++        if not keep_background:
++            try:
++                xyz = remove_point_cloud_background(xyz)
++            except ValueError as error:
++                raise ValueError(f'{depth}: {error}') from error
++        defect = 'bad' if gt is not None and gt.any() else 'good'
++        if gt is not None:
++            gt = (gt != 0).astype(np.uint8) * 255
++        write_sample(target_dir / defect, sample_id, rgb, xyz, gt)
++    return len(sample_ids)
++
++
++def process_dataset(root, target, categories=None, keep_background=False):
++    root = Path(root)
++    if categories:
++        class_dirs = [root / name for name in dict.fromkeys(categories)]
++    else:
++        class_dirs = sorted(path for path in root.glob('*') if (path / 'train').is_dir())
++    if not class_dirs:
++        raise ValueError(f'No Eyecandies classes found under {root}')
++
++    count = 0
++    with dataset_output(root, target) as staging:
++        for class_dir in class_dirs:
++            for source_split, target_split in [('train', 'train'), ('val', 'val'), ('test_public', 'test')]:
++                source_dir = class_dir / source_split / 'data'
++                if source_split == 'val' and not source_dir.parent.exists():
++                    continue
++                written = process_split(source_dir, staging / class_dir.name / target_split,
++                                        source_split == 'test_public', keep_background)
++                count += written
++                print(f'{class_dir.name}/{target_split}: {written} aligned samples', flush=True)
++    return count
++
++
++def main():
++    parser = argparse.ArgumentParser(description='Convert Eyecandies depth maps to organized XYZ for M3DM.')
++    parser.add_argument('--dataset_path', type=Path, default=Path('datasets/eyecandies'))
++    parser.add_argument('--target_dir', type=Path, default=Path('datasets/eyecandies_preprocessed'))
++    parser.add_argument('--category', action='append', help='Process only this class. Can be repeated.')
++    parser.add_argument('--keep-background', action='store_true', help='Keep the original metric world coordinates.')
++    args = parser.parse_args()
++    try:
++        count = process_dataset(args.dataset_path, args.target_dir, args.category, args.keep_background)
++        print(f'Wrote {count} aligned Eyecandies samples to {args.target_dir}.')
++    except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError) as error:
++        parser.exit(1, f'{error}\n')
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/utils/preprocessing.py b/utils/preprocessing.py
+index 632a438d4ab12c3c0ec50c463b397ed717951874..9bf45418a5de8e03f4da2417f1aa6a9a18d5322a 100644
+--- a/utils/preprocessing.py
++++ b/utils/preprocessing.py
+@@ -1,153 +1,121 @@
+-import os
+-import numpy as np
+-import tifffile as tiff
+-import open3d as o3d
+-from pathlib import Path
+-from PIL import Image
+-import math
+-import mvtec3d_util as mvt_util
+ import argparse
++from pathlib import Path
+ 
+-
+-def get_edges_of_pc(organized_pc):
+-    unorganized_edges_pc = organized_pc[0:10, :, :].reshape(organized_pc[0:10, :, :].shape[0]*organized_pc[0:10, :, :].shape[1],organized_pc[0:10, :, :].shape[2])
+-    unorganized_edges_pc = np.concatenate([unorganized_edges_pc,organized_pc[-10:, :, :].reshape(organized_pc[-10:, :, :].shape[0] * organized_pc[-10:, :, :].shape[1],organized_pc[-10:, :, :].shape[2])],axis=0)
+-    unorganized_edges_pc = np.concatenate([unorganized_edges_pc, organized_pc[:, 0:10, :].reshape(organized_pc[:, 0:10, :].shape[0] * organized_pc[:, 0:10, :].shape[1],organized_pc[:, 0:10, :].shape[2])], axis=0)
+-    unorganized_edges_pc = np.concatenate([unorganized_edges_pc, organized_pc[:, -10:, :].reshape(organized_pc[:, -10:, :].shape[0] * organized_pc[:, -10:, :].shape[1],organized_pc[:, -10:, :].shape[2])], axis=0)
+-    unorganized_edges_pc = unorganized_edges_pc[np.nonzero(np.all(unorganized_edges_pc != 0, axis=1))[0],:]
+-    return unorganized_edges_pc
+-
+-def get_plane_eq(unorganized_pc,ransac_n_pts=50):
+-    o3d_pc = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(unorganized_pc))
+-    plane_model, inliers = o3d_pc.segment_plane(distance_threshold=0.004, ransac_n=ransac_n_pts, num_iterations=1000)
+-    return plane_model
+-
+-def remove_plane(organized_pc_clean, organized_rgb ,distance_threshold=0.005):
+-    # PREP PC
+-    unorganized_pc = mvt_util.organized_pc_to_unorganized_pc(organized_pc_clean)
+-    unorganized_rgb = mvt_util.organized_pc_to_unorganized_pc(organized_rgb)
+-    clean_planeless_unorganized_pc = unorganized_pc.copy()
+-    planeless_unorganized_rgb = unorganized_rgb.copy()
+-
+-    # REMOVE PLANE
+-    plane_model = get_plane_eq(get_edges_of_pc(organized_pc_clean))
+-    distances = np.abs(np.dot(np.array(plane_model), np.hstack((clean_planeless_unorganized_pc, np.ones((clean_planeless_unorganized_pc.shape[0], 1)))).T))
+-    plane_indices = np.argwhere(distances < distance_threshold)
+-
+-    planeless_unorganized_rgb[plane_indices] = 0
+-    clean_planeless_unorganized_pc[plane_indices] = 0
+-    clean_planeless_organized_pc = clean_planeless_unorganized_pc.reshape(organized_pc_clean.shape[0],
+-                                                                          organized_pc_clean.shape[1],
+-                                                                          organized_pc_clean.shape[2])
+-    planeless_organized_rgb = planeless_unorganized_rgb.reshape(organized_rgb.shape[0],
+-                                                                          organized_rgb.shape[1],
+-                                                                          organized_rgb.shape[2])
+-    return clean_planeless_organized_pc, planeless_organized_rgb
+-
+-
+-
+-def connected_components_cleaning(organized_pc, organized_rgb, image_path):
+-    unorganized_pc = mvt_util.organized_pc_to_unorganized_pc(organized_pc)
+-    unorganized_rgb = mvt_util.organized_pc_to_unorganized_pc(organized_rgb)
+-
+-    nonzero_indices = np.nonzero(np.all(unorganized_pc != 0, axis=1))[0]
+-    unorganized_pc_no_zeros = unorganized_pc[nonzero_indices, :]
+-    o3d_pc = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(unorganized_pc_no_zeros))
+-    labels = np.array(o3d_pc.cluster_dbscan(eps=0.006, min_points=30, print_progress=False))
+-
+-
+-    unique_cluster_ids, cluster_size = np.unique(labels,return_counts=True)
+-    max_label = labels.max()
+-    if max_label>0:
+-        print("##########################################################################")
+-        print(f"Point cloud file {image_path} has {max_label + 1} clusters")
+-        print(f"Cluster ids: {unique_cluster_ids}. Cluster size {cluster_size}")
+-        print("##########################################################################\n\n")
+-
+-    largest_cluster_id = unique_cluster_ids[np.argmax(cluster_size)]
+-    outlier_indices_nonzero_array = np.argwhere(labels != largest_cluster_id)
+-    outlier_indices_original_pc_array = nonzero_indices[outlier_indices_nonzero_array]
+-    unorganized_pc[outlier_indices_original_pc_array] = 0
+-    unorganized_rgb[outlier_indices_original_pc_array] = 0
+-    organized_clustered_pc = unorganized_pc.reshape(organized_pc.shape[0],
+-                                                                          organized_pc.shape[1],
+-                                                                          organized_pc.shape[2])
+-    organized_clustered_rgb = unorganized_rgb.reshape(organized_rgb.shape[0],
+-                                                    organized_rgb.shape[1],
+-                                                    organized_rgb.shape[2])
+-    return organized_clustered_pc, organized_clustered_rgb
+-
+-def roundup_next_100(x):
+-    return int(math.ceil(x / 100.0)) * 100
+-
+-def pad_cropped_pc(cropped_pc, single_channel=False):
+-    orig_h, orig_w = cropped_pc.shape[0], cropped_pc.shape[1]
+-    round_orig_h = roundup_next_100(orig_h)
+-    round_orig_w = roundup_next_100(orig_w)
+-    large_side = max(round_orig_h, round_orig_w)
+-
+-    a = (large_side - orig_h) // 2
+-    aa = large_side - a - orig_h
+-
+-    b = (large_side - orig_w) // 2
+-    bb = large_side - b - orig_w
+-    if single_channel:
+-        return np.pad(cropped_pc, pad_width=((a, aa), (b, bb)), mode='constant')
+-    else:
+-        return np.pad(cropped_pc, pad_width=((a, aa), (b, bb), (0, 0)), mode='constant')
+-
+-def preprocess_pc(tiff_path):
+-    # READ FILES
+-    organized_pc = mvt_util.read_tiff_organized_pc(tiff_path)
+-    rgb_path = str(tiff_path).replace("xyz", "rgb").replace("tiff", "png")
+-    gt_path = str(tiff_path).replace("xyz", "gt").replace("tiff", "png")
+-    organized_rgb = np.array(Image.open(rgb_path))
+-
+-    organized_gt = None
+-    gt_exists = os.path.isfile(gt_path)
+-    if gt_exists:
+-        organized_gt = np.array(Image.open(gt_path))
+-
+-    # REMOVE PLANE
+-    planeless_organized_pc, planeless_organized_rgb = remove_plane(organized_pc, organized_rgb)
+-
+-
+-    # PAD WITH ZEROS TO LARGEST SIDE (SO THAT THE FINAL IMAGE IS SQUARE)
+-    padded_planeless_organized_pc = pad_cropped_pc(planeless_organized_pc, single_channel=False)
+-    padded_planeless_organized_rgb = pad_cropped_pc(planeless_organized_rgb, single_channel=False)
+-    if gt_exists:
+-       padded_organized_gt = pad_cropped_pc(organized_gt, single_channel=True)
+-
+-    organized_clustered_pc, organized_clustered_rgb = connected_components_cleaning(padded_planeless_organized_pc, padded_planeless_organized_rgb, tiff_path)
+-    # SAVE PREPROCESSED FILES
+-    tiff.imsave(tiff_path, organized_clustered_pc)
+-    Image.fromarray(organized_clustered_rgb).save(rgb_path)
+-    if gt_exists:
+-       Image.fromarray(padded_organized_gt).save(gt_path)
+-
+-
+-
+-if __name__ == '__main__':
+-    parser = argparse.ArgumentParser(description='Preprocess MVTec 3D-AD')
+-    parser.add_argument('dataset_path', type=str, help='The root path of the MVTec 3D-AD. The preprocessing is done inplace (i.e. the preprocessed dataset overrides the existing one)')
++import numpy as np
++import tifffile
++
++if __package__:
++    from .dataset_layout import check_aligned, dataset_output, paired_sample_paths, read_image, write_sample
++else:
++    from dataset_layout import check_aligned, dataset_output, paired_sample_paths, read_image, write_sample
++
++
++def remove_plane(xyz, rgb, distance_threshold=0.005):
++    import open3d as o3d
++
++    # M3DM fits the support plane to valid points within ten pixels of the edge.
++    border = np.ones(xyz.shape[:2], dtype=bool)
++    border[10:-10, 10:-10] = False
++    valid = np.all(xyz != 0, axis=2)
++    edge = xyz[border & valid]
++    if len(edge) < 3:
++        return xyz, rgb
++
++    cloud = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(edge))
++    plane, inliers = cloud.segment_plane(distance_threshold=0.004,
++                                         ransac_n=min(50, len(edge)), num_iterations=1000)
++    if len(inliers) < 3:
++        return xyz, rgb
++    on_plane = valid & (np.abs(xyz @ plane[:3] + plane[3]) < distance_threshold)
++    xyz[on_plane] = 0
++    rgb[on_plane] = 0
++    return xyz, rgb
++
++
++def connected_components_cleaning(xyz, rgb):
++    import open3d as o3d
++
++    valid = np.all(xyz != 0, axis=2)
++    if not valid.any():
++        return xyz, rgb
++
++    cloud = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(xyz[valid]))
++    labels = np.asarray(cloud.cluster_dbscan(eps=0.006, min_points=30))
++    components, counts = np.unique(labels[labels >= 0], return_counts=True)
++    if components.size:
++        outliers = valid.copy()
++        outliers[valid] = labels != components[counts.argmax()]
++        xyz[outliers] = 0
++        rgb[outliers] = 0
++    return xyz, rgb
++
++
++def preprocess_sample(xyz, rgb, gt):
++    nonfinite = ~np.isfinite(xyz).all(axis=2)
++    xyz[nonfinite] = 0
++    rgb[nonfinite] = 0
++    xyz, rgb = remove_plane(xyz, rgb)
++
++    height, width = xyz.shape[:2]
++    side = ((max(height, width) + 99) // 100) * 100
++    top, left = (side - height) // 2, (side - width) // 2
++    padding = ((top, side - height - top), (left, side - width - left))
++    xyz = np.pad(xyz, (*padding, (0, 0)))
++    rgb = np.pad(rgb, (*padding, (0, 0)))
++    if gt is not None:
++        gt = np.pad(gt, padding)
++
++    xyz, rgb = connected_components_cleaning(xyz, rgb)
++    return rgb, xyz, gt
++
++
++def process_dataset(root, output=None, categories=None):
++    root = Path(root)
++    matches = []
++    for split in ('train', 'validation', 'test'):
++        for group in sorted(root.glob(f'*/{split}/*')):
++            if not group.is_dir() or (categories and group.parent.parent.name not in categories):
++                continue
++            require_gt = split == 'test' and group.name != 'good'
++            matches.extend(paired_sample_paths(group, require_gt=require_gt))
++    if not matches:
++        raise ValueError(f'No RGB/XYZ samples found under {root}')
++
++    for count, (rgb_path, xyz_path, gt_path) in enumerate(matches, start=1):
++        rgb = read_image(rgb_path, 'RGB')
++        xyz = tifffile.imread(xyz_path)
++        gt = read_image(gt_path, 'L') if gt_path else None
++        check_aligned(rgb, xyz, gt, xyz_path)
++        if output is not None:
++            rgb, xyz, gt = preprocess_sample(xyz, rgb, gt)
++            check_aligned(rgb, xyz, gt, xyz_path)
++            group = xyz_path.parent.parent.relative_to(root)
++            write_sample(output / group, xyz_path.stem, rgb, xyz, gt)
++        if count % 50 == 0:
++            print(f'{count}/{len(matches)} samples checked', flush=True)
++    return len(matches)
++
++
++def main():
++    parser = argparse.ArgumentParser(description='Preprocess or check aligned MVTec 3D-AD samples.')
++    parser.add_argument('dataset_path', type=Path, help='Root containing the MVTec 3D-AD classes.')
++    output_mode = parser.add_mutually_exclusive_group()
++    output_mode.add_argument('--output-dir', type=Path, help='New directory for the preprocessed dataset.')
++    output_mode.add_argument('--check-only', action='store_true', help='Check file pairs and grid sizes.')
++    parser.add_argument('--category', action='append', help='Process only this class. Can be repeated.')
+     args = parser.parse_args()
++    try:
++        if args.check_only:
++            count = process_dataset(args.dataset_path, categories=args.category)
++            print(f'Checked {count} aligned MVTec 3D-AD samples.')
++        else:
++            target = args.output_dir or args.dataset_path.with_name(args.dataset_path.name + '_preprocessed')
++            with dataset_output(args.dataset_path, target) as staging:
++                count = process_dataset(args.dataset_path, staging, args.category)
++            print(f'Wrote {count} aligned MVTec 3D-AD samples to {target}.')
++    except (OSError, ValueError) as error:
++        parser.exit(1, f'{error}\n')
+ 
+ 
+-    root_path = args.dataset_path
+-    paths = Path(root_path).rglob('*.tiff')
+-    print(f"Found {len(list(paths))} tiff files in {root_path}")
+-    processed_files = 0
+-    for path in Path(root_path).rglob('*.tiff'):
+-        preprocess_pc(path)
+-        processed_files += 1
+-        if processed_files % 50 == 0:
+-            print(f"Processed {processed_files} tiff files...")
+-
+-
+-
+-
+-
+-
+-
+-
+-
++if __name__ == '__main__':
++    main()

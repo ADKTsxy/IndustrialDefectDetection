@@ -1,0 +1,3 @@
+[submodule "M3DM"]
+	path = third_party/M3DM
+	url = https://github.com/nomewang/M3DM.git

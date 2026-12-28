@@ -1,0 +1,23 @@
+# Reconstructed from third_party/M3DM and patches/m3dm.patch
+/M3DM/
+/.m3dm-*/
+
+# Local datasets, checkpoints and model outputs
+/samples/
+/data/
+/datasets/
+/checkpoints/
+/results/
+/pred_maps/
+*.pth
+*.ckpt
+*.pt
+*.safetensors
+
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.env
+.idea/
+.vscode/

@@ -1,2 +1,55 @@
 # IndustrialDefectDetection
-Code repo for IndustrialDefectDetection
+
+复现 M3DM，并测试 RGB 保持完整、测试集 XYZ 随机缺失时的异常检测性能。
+目标数据集为 MVTec 3D-AD 和 Eyecandies。
+
+## 首次使用
+
+在安装了 Git 和 Python 的环境中运行以下命令。恢复源码只需 Python 标准库。
+
+```bash
+git clone --recurse-submodules https://github.com/ADKTsxy/IndustrialDefectDetection.git
+cd IndustrialDefectDetection
+python scripts/m3dm.py prepare
+```
+
+若主仓库已经克隆，在仓库根目录先执行 `git submodule update --init --recursive`，再执行上面的 prepare 命令。
+
+| 路径 | 内容 |
+|---|---|
+| `third_party/M3DM/` | [官方 M3DM](https://github.com/nomewang/M3DM) 子模块，固定到 `62b7f46`，保留上游 MIT 许可 |
+| `patches/m3dm.patch` | 项目对预处理、数据加载、测试丢点、参数和说明文件的修改，包含新增的 dataset_layout.py |
+| `M3DM/` | 由官方版本和补丁生成的运行目录。模型与预处理命令见其中的 README.md |
+| `benchmark/` | 本项目的 CPU 检查脚本、输入统计 CSV 和早期池化预实验 |
+| `samples/` | 本地样本，需单独准备。数据集、权重和运行输出均不提交 |
+
+## CPU 验证
+
+在装有 NumPy、Pillow、tifffile、SciPy、PyTorch 和 torchvision 的环境中运行。
+本地样本放在 `samples/eyecandies_preprocessed/CandyCane/test/`，使用 good 的 03、04 和 bad 的 32、33。
+
+```bash
+python scripts/m3dm.py check
+python -B benchmark/test_loader.py
+python -B benchmark/check_dropout.py samples/eyecandies_preprocessed --category CandyCane
+```
+
+加载器测试覆盖 4 张图、7 个丢点比例、3 个种子。100% 丢点只测输入边界。
+`benchmark/candycane_input_check.csv` 记录点数和邻域半径，不代表模型成绩。
+完整推理另需 CUDA 扩展、模型权重和完整数据集。
+
+## 修改与同步
+
+直接在 `benchmark/` 编辑实验脚本。涉及 M3DM 的修改在生成的 `M3DM/` 下进行，
+保留 `third_party/M3DM/` 的官方版本。修改后运行以下命令，将本地差异写回主仓库。
+
+```bash
+python scripts/m3dm.py save
+python scripts/m3dm.py check
+git diff -- patches/m3dm.patch
+```
+
+提交时一并提交补丁。save 只收集上游已跟踪的文件和 `scripts/m3dm.py` 的 `EXTRA` 列表。
+如在运行目录新增源码，先把相对路径加入该列表。其他新文件不会被自动收集。
+切换版本前先检查并保存改动。若已有运行目录和补丁不一致，prepare 会停止以防覆盖。
+确认本地修改已保存后，将旧运行目录改名备份到仓库外，再执行 prepare 即可重新生成。
