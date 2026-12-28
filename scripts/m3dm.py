@@ -52,8 +52,11 @@ def main():
         tmp = Path(name)
         if action == "prepare" and not WORK.exists():
             stage = tmp / "source"
-            git("checkout-index", "--all", f"--prefix={stage.as_posix()}/", cwd=UPSTREAM)
-            git("apply", "--whitespace=nowarn", "--directory=" + stage.relative_to(ROOT).as_posix(),
+            # Match the exact mixed LF/CRLF blobs even when clone settings differ.
+            git("-c", "core.autocrlf=false", "checkout-index", "--all",
+                f"--prefix={stage.as_posix()}/", cwd=UPSTREAM)
+            git("-c", "core.autocrlf=false", "apply", "--whitespace=nowarn",
+                "--directory=" + stage.relative_to(ROOT).as_posix(),
                 "patches/m3dm.patch")
             if changes(stage, tmp) != PATCH.read_bytes():
                 raise SystemExit("Restored files differ from the recorded changes.")
