@@ -382,10 +382,10 @@ index 0000000000000000000000000000000000000000..ca4f9f134393589058f2288f9737622d
 +        yield staging
 +        staging.rename(target)
 diff --git a/utils/preprocess_eyecandies.py b/utils/preprocess_eyecandies.py
-index ebf9485a625f29aa2ae1a41a69f4ab4f82834605..4bbacf4b05fef06ac849970f8aa3c0224d1103b2 100644
+index ebf9485a625f29aa2ae1a41a69f4ab4f82834605..b65119da1481a678b860bd67798ab66e4be30623 100644
 --- a/utils/preprocess_eyecandies.py
 +++ b/utils/preprocess_eyecandies.py
-@@ -1,176 +1,134 @@
+@@ -1,176 +1,141 @@
 -import os
 -from shutil import copyfile
 -import cv2
@@ -633,9 +633,16 @@ index ebf9485a625f29aa2ae1a41a69f4ab4f82834605..4bbacf4b05fef06ac849970f8aa3c022
 +    suffixes = ['depth.png', 'info_depth.yaml', 'pose.txt', 'image_4.png']
 +    if public_test:
 +        suffixes.append('mask.png')
++    # The four per-defect masks also end in "_mask.png". Only the combined
++    # mask defines a sample ID. Keep orphaned combined masks detectable.
++    detail_masks = ('_bumps_mask.png', '_dents_mask.png',
++                    '_colors_mask.png', '_normals_mask.png')
 +    sample_ids = set()
 +    for suffix in suffixes:
-+        sample_ids.update(path.name[:-(len(suffix) + 1)] for path in raw_dir.glob(f'*_{suffix}'))
++        for path in raw_dir.glob(f'*_{suffix}'):
++            if suffix == 'mask.png' and path.name.endswith(detail_masks):
++                continue
++            sample_ids.add(path.name[:-(len(suffix) + 1)])
 +    if not sample_ids:
 +        raise ValueError(f'No Eyecandies samples found under {raw_dir}')
 +

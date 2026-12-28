@@ -103,6 +103,9 @@ class Preprocessing(unittest.TestCase):
             np.savetxt(folder / f"{key}_pose.txt", np.eye(4))
             if split == "test_public":
                 Image.fromarray(gt if key == "32" else gt * 0).save(folder / f"{key}_mask.png")
+                # Official per-defect masks coexist with the combined test mask.
+                for kind in ("bumps", "dents", "colors", "normals"):
+                    Image.fromarray(gt * 0).save(folder / f"{key}_{kind}_mask.png")
         self.assertEqual(eye.process_dataset(self.raw, self.out), 4)
         y, x = np.indices(depth.shape)
         expected = np.stack([(x-256)/711.11, -np.ones_like(x), (y-256)/711.11], -1) * .1

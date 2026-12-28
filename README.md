@@ -23,6 +23,24 @@ python scripts/m3dm.py prepare
 | `benchmark/` | 本项目的 CPU 检查脚本、输入统计 CSV 和早期池化预实验 |
 | `samples/` | 本地样本，需单独准备。数据集、权重和运行输出均不提交 |
 
+## 官方数据
+
+原始压缩包可放在 `datasets/downloads/`，该目录已由 Git 忽略。解压后按下面的路径检查目录层级。
+
+| 来源 | 原始目录示例 | 用途 |
+|---|---|---|
+| [MVTec 3D-AD](https://www.mvtec.com/research-teaching/datasets/mvtec-3d-ad) | `datasets/mvtec3d/bagel/train/good/xyz/` | [原论文](https://openaccess.thecvf.com/content/CVPR2023/papers/Wang_Multimodal_Industrial_Anomaly_Detection_via_Hybrid_Fusion_CVPR_2023_paper.pdf)复现 |
+| [Eyecandies](https://eyecan-ai.github.io/eyecandies/download) | `datasets/eyecandies/CandyCane/test_public/data/` | 扩展评测。使用公开测试集的合并标注，排除无标注的 test_private |
+
+从主仓库根目录运行单类别预处理。输出目录应为新路径。
+
+```bash
+python M3DM/utils/preprocessing.py datasets/mvtec3d --category bagel --output-dir datasets/mvtec3d_bagel
+python M3DM/utils/preprocess_eyecandies.py --dataset_path datasets/eyecandies --category CandyCane --target_dir datasets/eyecandies_candycane
+python benchmark/check_alignment.py datasets/mvtec3d_bagel --category bagel
+python benchmark/check_alignment.py datasets/eyecandies_candycane --category CandyCane
+```
+
 ## CPU 验证
 
 在装有 NumPy、Pillow、tifffile、SciPy、PyTorch 和 torchvision 的环境中运行。
