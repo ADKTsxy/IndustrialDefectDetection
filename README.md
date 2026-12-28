@@ -30,9 +30,17 @@ python scripts/m3dm.py prepare
 
 ```bash
 python scripts/m3dm.py check
+python -B benchmark/test_preprocessing.py
+python -B benchmark/check_alignment.py
 python -B benchmark/test_loader.py
 python -B benchmark/check_dropout.py samples/eyecandies_preprocessed --category CandyCane
 ```
+
+`test_preprocessing.py` 还需 PyYAML 和 Open3D。它在临时目录生成带已知坐标和标注的合成样本，无需下载数据。
+`check_alignment.py` 默认读取本地 CandyCane 数据，也可传入预处理目录和 `--category bagel` 等参数。
+示例输出见 [candycane_alignment.csv](benchmark/candycane_alignment.csv)。`partial_zero` 统计仅部分坐标为零的位置。
+`gt224` 统计加载器实际返回的缺陷像素，`gt_on_xyz_grid` 统计将同一标注按 XYZ 采样规则缩放后的缺陷像素。
+`xor_pixels` 统计两张掩码取值不同的位置数，只作诊断，未修改 GT。非测试行的缩放统计留空。
 
 加载器测试覆盖 4 张图、7 个丢点比例、3 个种子。100% 丢点只测输入边界。
 `benchmark/candycane_input_check.csv` 记录点数和邻域半径，不代表模型成绩。

@@ -1,0 +1,12 @@
+sample,valid,partial_zero,gt,gt_valid,valid224,gt224,gt_valid224,gt_on_xyz_grid,xor_pixels
+train/good/rgb/037.png,14195,31,0,0,,,,,
+train/good/rgb/038.png,10262,21,0,0,,,,,
+val/good/rgb/67.png,10192,51,0,0,,,,,
+val/good/rgb/68.png,13148,38,0,0,,,,,
+val/good/rgb/69.png,12591,30,0,0,,,,,
+val/good/rgb/70.png,12677,33,0,0,,,,,
+val/good/rgb/71.png,12318,62,0,0,,,,,
+test/bad/rgb/32.png,16051,31,338,338,3059,65,65,67,22
+test/bad/rgb/33.png,14193,96,305,304,2699,56,56,59,15
+test/good/rgb/03.png,17340,35,0,0,3313,0,0,0,0
+test/good/rgb/04.png,12287,23,0,0,2339,0,0,0,0
