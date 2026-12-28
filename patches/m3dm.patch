@@ -381,6 +381,90 @@ index 0000000000000000000000000000000000000000..ca4f9f134393589058f2288f9737622d
 +        staging = Path(temporary)
 +        yield staging
 +        staging.rename(target)
+diff --git a/utils/low_memory_dbscan.py b/utils/low_memory_dbscan.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..cc9460069e0959d5fb3f2a90a51cef2efe74bd53
+--- /dev/null
++++ b/utils/low_memory_dbscan.py
+@@ -0,0 +1,78 @@
++"""DBSCAN for dense 3-D scans without storing every pair of point neighbors."""
++import numpy as np
++from scipy.sparse import coo_matrix
++from scipy.sparse.csgraph import connected_components
++from scipy.spatial import cKDTree
++from scipy.spatial.distance import cdist
++
++
++def _components(points, keys, eps):
++    # A cell's diameter is sqrt(3)*eps/2 < eps. Every core point in a
++    # cell belongs to the same component. A representative can prove a
++    # connection, but cannot rule one out.
++    _, first, ids, counts = np.unique(keys, return_index=True, return_inverse=True,
++                                      return_counts=True)
++    representatives = points[first]
++    size = len(first)
++    lo, hi = representatives.copy(), representatives.copy()
++    np.minimum.at(lo, ids, points)
++    np.maximum.at(hi, ids, points)
++    centers = (hi + lo) / 2
++    # Centers of boxes joined by any pair of neighbors are < 3*eps apart.
++    a, b = cKDTree(centers).query_pairs(3*eps, output_type="ndarray").T
++    delta = representatives[a] - representatives[b]
++    certain = (delta * delta).sum(1) < eps**2
++    graph = coo_matrix((np.ones(certain.sum(), dtype=bool), (a[certain], b[certain])),
++                       shape=(size, size))
++    _, labels = connected_components(graph, directed=False)
++    different = labels[a] != labels[b]
++    a, b = a[different], b[different]
++    gap = np.maximum(np.maximum(lo[a]-hi[b], lo[b]-hi[a]), 0)
++    possible = (gap*gap).sum(1) < eps**2
++    if possible.any():
++        groups = np.split(points[ids.argsort()], counts.cumsum()[:-1])
++        for i, j in zip(a[possible], b[possible]):
++            if labels[i] == labels[j]:
++                continue
++            # Bound temporary memory even for unusually dense cells.
++            small, large = sorted((groups[i], groups[j]), key=len)
++            if any((cdist(small[k:k+32], large, "sqeuclidean") < eps**2).any()
++                   for k in range(0, len(small), 32)):
++                labels[labels == labels[j]] = labels[i]
++    # Use the first core point in input order to reproduce cluster discovery
++    # order and break ties for border points touching more than one cluster.
++    rank = np.full(size, len(points), dtype=int)
++    np.minimum.at(rank, labels, first)
++    return rank[labels[ids]]
++
++
++def cluster_ids(xyz, eps=.006, min_points=30):
++    points = np.asarray(xyz, dtype=np.float64)
++    labels = np.full(len(points), -1, dtype=int)
++    if len(points) < min_points:
++        return labels
++    cell = np.floor((points - points.min(0)) / (eps/2)).astype(np.int64)
++    keys = np.ravel_multi_index(cell.T, cell.max(0)+1)
++    _, ids, counts = np.unique(keys, return_inverse=True, return_counts=True)
++    core = counts[ids] >= min_points
++    if not core.all():
++        # Sparse cells may still contain core points. Include the point itself.
++        distances = cKDTree(points).query(points[~core], k=[min_points],
++                                          distance_upper_bound=eps)[0]
++        core[~core] = distances[:, 0] < eps
++    if not core.any():
++        return labels
++    labels[core] = _components(points[core], keys[core], eps)
++    if not core.all():
++        tree = cKDTree(points[core])
++        border = np.flatnonzero(~core)
++        neighbors = tree.query_ball_point(points[border], eps)
++        core_ids = np.flatnonzero(core)
++        for idx, near in zip(border, neighbors):
++            if near:
++                candidates = core_ids[near]
++                diff = points[candidates] - points[idx]
++                candidates = candidates[(diff*diff).sum(1) < eps**2]
++                if candidates.size:
++                    labels[idx] = labels[candidates].min()
++    return labels
 diff --git a/utils/preprocess_eyecandies.py b/utils/preprocess_eyecandies.py
 index ebf9485a625f29aa2ae1a41a69f4ab4f82834605..b65119da1481a678b860bd67798ab66e4be30623 100644
 --- a/utils/preprocess_eyecandies.py
@@ -704,10 +788,10 @@ index ebf9485a625f29aa2ae1a41a69f4ab4f82834605..b65119da1481a678b860bd67798ab66e
 +if __name__ == '__main__':
 +    main()
 diff --git a/utils/preprocessing.py b/utils/preprocessing.py
-index 632a438d4ab12c3c0ec50c463b397ed717951874..9bf45418a5de8e03f4da2417f1aa6a9a18d5322a 100644
+index 632a438d4ab12c3c0ec50c463b397ed717951874..783b8c465a08fcf1a202a049407dbb080b59e84f 100644
 --- a/utils/preprocessing.py
 +++ b/utils/preprocessing.py
-@@ -1,153 +1,121 @@
+@@ -1,153 +1,132 @@
 -import os
 -import numpy as np
 -import tifffile as tiff
@@ -804,7 +888,49 @@ index 632a438d4ab12c3c0ec50c463b397ed717951874..9bf45418a5de8e03f4da2417f1aa6a9a
 -    bb = large_side - b - orig_w
 -    if single_channel:
 -        return np.pad(cropped_pc, pad_width=((a, aa), (b, bb)), mode='constant')
--    else:
++import numpy as np
++import tifffile
++
++if __package__:
++    from .dataset_layout import check_aligned, dataset_output, paired_sample_paths, read_image, write_sample
++else:
++    from dataset_layout import check_aligned, dataset_output, paired_sample_paths, read_image, write_sample
++
++
++def remove_plane(xyz, rgb, distance_threshold=0.005):
++    import open3d as o3d
++
++    # M3DM fits the support plane to valid points within ten pixels of the edge.
++    border = np.ones(xyz.shape[:2], dtype=bool)
++    border[10:-10, 10:-10] = False
++    valid = np.all(xyz != 0, axis=2)
++    edge = xyz[border & valid]
++    if len(edge) < 3:
++        return xyz, rgb
++
++    cloud = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(edge))
++    plane, inliers = cloud.segment_plane(distance_threshold=0.004,
++                                         ransac_n=min(50, len(edge)), num_iterations=1000)
++    if len(inliers) < 3:
++        return xyz, rgb
++    on_plane = valid & (np.abs(xyz @ plane[:3] + plane[3]) < distance_threshold)
++    xyz[on_plane] = 0
++    rgb[on_plane] = 0
++    return xyz, rgb
++
++
++def connected_components_cleaning(xyz, rgb, low_memory=False):
++    valid = np.all(xyz != 0, axis=2)
++    if not valid.any():
++        return xyz, rgb
++
++    if low_memory:
++        if __package__:
++            from .low_memory_dbscan import cluster_ids
++        else:
++            from low_memory_dbscan import cluster_ids
++        labels = cluster_ids(xyz[valid], eps=0.006, min_points=30)
+     else:
 -        return np.pad(cropped_pc, pad_width=((a, aa), (b, bb), (0, 0)), mode='constant')
 -
 -def preprocess_pc(tiff_path):
@@ -841,46 +967,9 @@ index 632a438d4ab12c3c0ec50c463b397ed717951874..9bf45418a5de8e03f4da2417f1aa6a9a
 -if __name__ == '__main__':
 -    parser = argparse.ArgumentParser(description='Preprocess MVTec 3D-AD')
 -    parser.add_argument('dataset_path', type=str, help='The root path of the MVTec 3D-AD. The preprocessing is done inplace (i.e. the preprocessed dataset overrides the existing one)')
-+import numpy as np
-+import tifffile
-+
-+if __package__:
-+    from .dataset_layout import check_aligned, dataset_output, paired_sample_paths, read_image, write_sample
-+else:
-+    from dataset_layout import check_aligned, dataset_output, paired_sample_paths, read_image, write_sample
-+
-+
-+def remove_plane(xyz, rgb, distance_threshold=0.005):
-+    import open3d as o3d
-+
-+    # M3DM fits the support plane to valid points within ten pixels of the edge.
-+    border = np.ones(xyz.shape[:2], dtype=bool)
-+    border[10:-10, 10:-10] = False
-+    valid = np.all(xyz != 0, axis=2)
-+    edge = xyz[border & valid]
-+    if len(edge) < 3:
-+        return xyz, rgb
-+
-+    cloud = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(edge))
-+    plane, inliers = cloud.segment_plane(distance_threshold=0.004,
-+                                         ransac_n=min(50, len(edge)), num_iterations=1000)
-+    if len(inliers) < 3:
-+        return xyz, rgb
-+    on_plane = valid & (np.abs(xyz @ plane[:3] + plane[3]) < distance_threshold)
-+    xyz[on_plane] = 0
-+    rgb[on_plane] = 0
-+    return xyz, rgb
-+
-+
-+def connected_components_cleaning(xyz, rgb):
-+    import open3d as o3d
-+
-+    valid = np.all(xyz != 0, axis=2)
-+    if not valid.any():
-+        return xyz, rgb
-+
-+    cloud = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(xyz[valid]))
-+    labels = np.asarray(cloud.cluster_dbscan(eps=0.006, min_points=30))
++        import open3d as o3d
++        cloud = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(xyz[valid]))
++        labels = np.asarray(cloud.cluster_dbscan(eps=0.006, min_points=30))
 +    components, counts = np.unique(labels[labels >= 0], return_counts=True)
 +    if components.size:
 +        outliers = valid.copy()
@@ -890,7 +979,7 @@ index 632a438d4ab12c3c0ec50c463b397ed717951874..9bf45418a5de8e03f4da2417f1aa6a9a
 +    return xyz, rgb
 +
 +
-+def preprocess_sample(xyz, rgb, gt):
++def preprocess_sample(xyz, rgb, gt, low_memory=False):
 +    nonfinite = ~np.isfinite(xyz).all(axis=2)
 +    xyz[nonfinite] = 0
 +    rgb[nonfinite] = 0
@@ -905,11 +994,11 @@ index 632a438d4ab12c3c0ec50c463b397ed717951874..9bf45418a5de8e03f4da2417f1aa6a9a
 +    if gt is not None:
 +        gt = np.pad(gt, padding)
 +
-+    xyz, rgb = connected_components_cleaning(xyz, rgb)
++    xyz, rgb = connected_components_cleaning(xyz, rgb, low_memory)
 +    return rgb, xyz, gt
 +
 +
-+def process_dataset(root, output=None, categories=None):
++def process_dataset(root, output=None, categories=None, low_memory=False):
 +    root = Path(root)
 +    matches = []
 +    for split in ('train', 'validation', 'test'):
@@ -927,7 +1016,7 @@ index 632a438d4ab12c3c0ec50c463b397ed717951874..9bf45418a5de8e03f4da2417f1aa6a9a
 +        gt = read_image(gt_path, 'L') if gt_path else None
 +        check_aligned(rgb, xyz, gt, xyz_path)
 +        if output is not None:
-+            rgb, xyz, gt = preprocess_sample(xyz, rgb, gt)
++            rgb, xyz, gt = preprocess_sample(xyz, rgb, gt, low_memory)
 +            check_aligned(rgb, xyz, gt, xyz_path)
 +            group = xyz_path.parent.parent.relative_to(root)
 +            write_sample(output / group, xyz_path.stem, rgb, xyz, gt)
@@ -943,6 +1032,8 @@ index 632a438d4ab12c3c0ec50c463b397ed717951874..9bf45418a5de8e03f4da2417f1aa6a9a
 +    output_mode.add_argument('--output-dir', type=Path, help='New directory for the preprocessed dataset.')
 +    output_mode.add_argument('--check-only', action='store_true', help='Check file pairs and grid sizes.')
 +    parser.add_argument('--category', action='append', help='Process only this class. Can be repeated.')
++    parser.add_argument('--low-memory', action='store_true', help='Use SciPy cell-based DBSCAN.')
++    parser.add_argument('--seed', type=int, help='Seed Open3D RANSAC before processing.')
      args = parser.parse_args()
 +    try:
 +        if args.check_only:
@@ -950,8 +1041,11 @@ index 632a438d4ab12c3c0ec50c463b397ed717951874..9bf45418a5de8e03f4da2417f1aa6a9a
 +            print(f'Checked {count} aligned MVTec 3D-AD samples.')
 +        else:
 +            target = args.output_dir or args.dataset_path.with_name(args.dataset_path.name + '_preprocessed')
++            if args.seed is not None:
++                import open3d as o3d
++                o3d.utility.random.seed(args.seed)
 +            with dataset_output(args.dataset_path, target) as staging:
-+                count = process_dataset(args.dataset_path, staging, args.category)
++                count = process_dataset(args.dataset_path, staging, args.category, args.low_memory)
 +            print(f'Wrote {count} aligned MVTec 3D-AD samples to {target}.')
 +    except (OSError, ValueError) as error:
 +        parser.exit(1, f'{error}\n')

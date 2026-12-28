@@ -18,7 +18,7 @@ python scripts/m3dm.py prepare
 | 路径 | 内容 |
 |---|---|
 | `third_party/M3DM/` | [官方 M3DM](https://github.com/nomewang/M3DM) 子模块，固定到 `62b7f46`，保留上游 MIT 许可 |
-| `patches/m3dm.patch` | 项目对预处理、数据加载、测试丢点、参数和说明文件的修改，包含新增的 dataset_layout.py |
+| `patches/m3dm.patch` | 项目对预处理、数据加载、测试丢点、参数和说明文件的修改，包含数据配对与低内存 DBSCAN 代码 |
 | `M3DM/` | 由官方版本和补丁生成的运行目录。模型与预处理命令见其中的 README.md |
 | `benchmark/` | 本项目的 CPU 检查脚本、输入统计 CSV 和早期池化预实验 |
 | `samples/` | 本地样本，需单独准备。数据集、权重和运行输出均不提交 |
@@ -35,11 +35,25 @@ python scripts/m3dm.py prepare
 从主仓库根目录运行单类别预处理。输出目录应为新路径。
 
 ```bash
-python M3DM/utils/preprocessing.py datasets/mvtec3d --category bagel --output-dir datasets/mvtec3d_bagel
+python M3DM/utils/preprocessing.py datasets/mvtec3d --category bagel --output-dir datasets/mvtec3d_bagel --low-memory --seed 42
 python M3DM/utils/preprocess_eyecandies.py --dataset_path datasets/eyecandies --category CandyCane --target_dir datasets/eyecandies_candycane
 python benchmark/check_alignment.py datasets/mvtec3d_bagel --category bagel
 python benchmark/check_alignment.py datasets/eyecandies_candycane --category CandyCane
 ```
+
+上述 bagel 命令使用 Open3D 拟合平面，并用 SciPy 分块计算 DBSCAN。每个网格单元内的点互为邻居，先合并单元内核心点，再对无法直接判断连通性的单元对计算距离。所有原始有效点均参与计算，参数仍为 eps 0.006、min_points 30。省略 `--low-memory` 可使用默认 Open3D 聚类。完整分辨率的两种输出尚未逐张对照，正式复现需记录后端及随机种子。
+
+## 核对整类原始文件和模型输入
+
+以下命令检查已处理的文件与原始数据是否配对，核对 bagel 保留点的坐标、颜色和 GT，检查 CandyCane 的重投影误差。随后用真实测试加载器检查每张图的 RGB、GT、标签、路径、丢点数和深度同步。输出 CSV 需要新文件名。
+
+```bash
+python -B benchmark/verify_category.py mvtec3d datasets/mvtec3d datasets/mvtec3d_bagel bagel results/checks/bagel.csv
+python -B benchmark/verify_category.py eyecandies datasets/eyecandies datasets/eyecandies_candycane CandyCane results/checks/candycane.csv
+python -B benchmark/plot_inputs.py
+```
+
+默认测试比例为 0%、10%、30%、50%、70%、90%，种子为 42。每行对应一张测试图和一种比例。`valid` 与 `retained` 分别为丢点前后的有效点数，`gt_retained` 统计标注区域中保留的有效点。Matplotlib 示例图保存在 `results/checks/input_examples.png`。CSV 和图仅说明输入情况。
 
 ## CPU 验证
 

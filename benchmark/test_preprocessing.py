@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT / "M3DM"))
 from utils import preprocess_eyecandies as eye
 from utils import preprocessing as mv
 from utils.dataset_layout import dataset_output, paired_sample_paths, read_image, write_sample
+from utils.low_memory_dbscan import cluster_ids
 
 
 class Preprocessing(unittest.TestCase):
@@ -21,6 +22,48 @@ class Preprocessing(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.raw = Path(temp.name) / "raw"
         self.out = Path(temp.name) / "processed"
+
+    def test_dbscan_equivalence(self):
+        import open3d as o3d
+
+        def compare(points, k):
+            cloud = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(points))
+            reference = np.asarray(cloud.cluster_dbscan(eps=.006, min_points=k))
+            labels = cluster_ids(points, min_points=k)
+            nonnoise = labels >= 0
+            labels[nonnoise] = np.unique(labels[nonnoise], return_inverse=True)[1]
+            np.testing.assert_array_equal(labels, reference)
+
+        for seed in range(25):
+            rng = np.random.default_rng(seed)
+            compare(rng.uniform(0, .05, (1500, 3)), 10)
+        # A border point touches two components without being core itself.
+        left = np.array([-.009]*32 + [-.005])
+        x = np.r_[0., left, -left, .020, .021]
+        points = np.column_stack((x, np.zeros((len(x), 2))))
+        compare(points, 30)
+        compare(points[::-1].copy(), 30)
+        compare(points[:5], 30)
+        compare(np.zeros((100, 3)), 30)
+
+    @unittest.skipUnless((ROOT / "datasets/mvtec3d/bagel/train/good/xyz/121.tiff").exists(),
+                         "optional raw bagel data unavailable")
+    def test_dbscan_bagel_subsets(self):
+        import open3d as o3d
+        o3d.utility.random.seed(42)
+        xyz = tifffile.imread(ROOT / "datasets/mvtec3d/bagel/train/good/xyz/121.tiff")
+        xyz[~np.isfinite(xyz).all(-1)] = 0
+        rgb = np.zeros_like(xyz, dtype="uint8")
+        xyz, _ = mv.remove_plane(xyz, rgb)
+        sets = [xyz[y:y+75, x:x+100] for y, x in [(200, 300), (380, 150), (520, 350)]]
+        sets.append(xyz[(xyz != 0).all(-1)][::16, None, :])
+        for block in sets:
+            color = np.ones_like(block, dtype="uint8")
+            self.assertTrue((block != 0).all(-1).any())
+            reference = mv.connected_components_cleaning(block.copy(), color.copy())
+            actual = mv.connected_components_cleaning(block.copy(), color.copy(), low_memory=True)
+            for a, b in zip(actual, reference):
+                np.testing.assert_array_equal(a, b)
 
     def test_mvtec_scene(self):
         # Odd padding in both dimensions, a dense object, a smaller cluster and noise.

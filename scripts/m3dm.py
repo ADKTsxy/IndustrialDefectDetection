@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 UPSTREAM = ROOT / "third_party" / "M3DM"
 WORK = ROOT / "M3DM"
 PATCH = ROOT / "patches" / "m3dm.patch"
-EXTRA = ("utils/dataset_layout.py",)
+EXTRA = ("utils/dataset_layout.py", "utils/low_memory_dbscan.py")
 
 
 def git(*args, cwd=ROOT, env=None):
