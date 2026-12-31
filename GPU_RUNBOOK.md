@@ -18,15 +18,33 @@
 
 建议先申请一张 NVIDIA GPU，显存 24 GB、主机内存 64 GB，使用 Linux。此为预留建议，尚无显存或峰值内存实测。每张训练图在三路 float32 特征库占用约 39 MiB。抽样前 bagel 仅特征约 9.30 GiB，CandyCane 约 15.29 GiB，拼接、投影和距离矩阵还需额外主机内存。一次跑一类。
 
-优先使用课题组已有的兼容环境。上游使用 PyTorch 1.9 和 CUDA 11.3，本项目离线加载使用 `torch.load(weights_only=True)`，需要支持此参数和安全加载 Namespace 的新版本。CPU 联调使用 Python 3.10、torch 2.14.1+cpu 和 torchvision 0.29.2+cpu。GPU 版本组合尚待验证。先按服务器驱动、编译工具链和 CUDA 版本安装匹配的 GPU 版 torch、torchvision，检查 nvcc 和 C++ 编译器，再补依赖。以下沿用上游两个扩展来源，可能需要按服务器环境重新编译。无需重新训练 UFF。
+优先使用课题组已有的兼容环境。上游使用 PyTorch 1.9 和 CUDA 11.3，本项目离线加载使用 `torch.load(weights_only=True)`，需要支持此参数和安全加载 Namespace 的新版本。CPU 联调使用 Python 3.10、torch 2.14.1+cpu 和 torchvision 0.29.2+cpu。RTX 4080 上的 torch 2.14.1+cu126 和 torchvision 0.29.1+cu126 已通过基础矩阵运算和 CPU 合成测试，专用算子待验证。无需重新训练 UFF。
 
 ```bash
 nvidia-smi
 nvcc --version
 python -c "import torch, torchvision; print(torch.__version__, torch.version.cuda); assert torch.cuda.is_available()"
 python -m pip install -r requirements-eval.txt ninja
+python -m pip check
+```
+
+### PointNet2 构建与加载检查
+
+在 Linux 的 m3dm 环境中使用 [Pointnet2_PyTorch](https://github.com/erikwijmans/Pointnet2_PyTorch/tree/b5ceb6d9ca0467ea34beb81023f96ee82228f626)。已有下列提交时直接运行最后一行。CUDA_HOME 默认取 `~/miniconda3/envs/m3dm-cuda126`，也可指定同版本工具链。
+
+```bash
+mkdir -p "$HOME/m3dm_setup"
+git clone https://github.com/erikwijmans/Pointnet2_PyTorch.git "$HOME/m3dm_setup/Pointnet2_PyTorch"
+git -C "$HOME/m3dm_setup/Pointnet2_PyTorch" checkout --detach b5ceb6d9ca0467ea34beb81023f96ee82228f626
+python -B scripts/build_pointnet2.py
+```
+
+脚本校验提交，导出临时副本，仅调整 setup.py 和 pointnet2_utils.py 中的架构设置。隐藏 GPU，指定 8.9，限制 Ninja 为单任务。使用当前环境离线构建 wheel，禁止导入时回退到即时编译。成功后打印本次独立生成的 wheel 完整路径。该检查不会安装包或执行 GPU 内核。
+
+确认构建和加载通过后，用 `python -m pip install --no-index --no-deps` 加上本次打印的完整 wheel 路径安装到当前环境。不要用通配符混选旧版本。在空闲且允许使用的单卡上另行验证 FPS 和 gather 数值。KNN_CUDA 需单独检查兼容性。
+
+```bash
 python -m pip install https://github.com/unlimblue/KNN_CUDA/releases/download/0.2/KNN_CUDA-0.2-py3-none-any.whl
-python -m pip install --no-build-isolation "git+https://github.com/erikwijmans/Pointnet2_PyTorch.git#subdirectory=pointnet2_ops_lib"
 python -m pip check
 python benchmark/check_weights.py --weights-only
 ```
