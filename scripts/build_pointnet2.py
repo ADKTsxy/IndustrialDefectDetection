@@ -54,6 +54,30 @@ def check_wheel(wheel, unpacked):
         sys.path.pop(0)
 
 
+def configure_headers(cuda, nvidia):
+    # nvcc knows its target directory, but plain C++ files include CUDA headers too.
+    roots = [cuda / "include", cuda / "targets/x86_64-linux/include"]
+    includes = roots + [root / "cccl" for root in roots]
+    # Minimal toolkit installs may rely on PyTorch's NVIDIA packages for math headers.
+    includes.extend(nvidia / lib / "include" for lib in ("cublas", "cusparse", "cusolver", "curand"))
+    paths = [str(p) for p in includes if p.is_dir()]
+    if os.environ.get("CPATH"):
+        paths.append(os.environ["CPATH"])
+    if paths:
+        os.environ["CPATH"] = os.pathsep.join(paths)
+
+    headers = ("cuda_runtime_api.h", "cuda_runtime.h", "crt/host_config.h", "cusparse.h",
+               "cublas_v2.h", "cublasLt.h", "cusolverDn.h")
+    probe = "".join(f"#if !__has_include(<{h}>)\n#error Missing {h}\n#endif\n" for h in headers)
+    compiler = os.environ.get("CXX", "c++")
+    result = subprocess.run([compiler, "-std=c++20", "-E", "-x", "c++", "-"],
+                            input=probe, text=True, stdout=subprocess.DEVNULL)
+    if result.returncode:
+        print("Checked include directories:", *includes, sep="\n  ", file=sys.stderr)
+        raise SystemExit("CUDA header check failed before building the wheel.")
+    print("CUDA header check passed:", *paths, sep="\n  ", flush=True)
+
+
 def main():
     os.environ.update(CUDA_VISIBLE_DEVICES="", TORCH_CUDA_ARCH_LIST="8.9", MAX_JOBS="1",
                       OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
@@ -65,16 +89,8 @@ def main():
 
     if torch.version.cuda != "12.6" or not (cuda / "bin/nvcc").is_file() or not is_ninja_available():
         raise SystemExit("Check PyTorch cu126, CUDA_HOME/bin/nvcc and Ninja in the m3dm environment.")
-    # ATen CUDA headers reference math libraries not supplied by the minimal nvcc toolkit.
-    nvidia = Path(torch.__file__).resolve().parent.parent / "nvidia"
-    includes = [nvidia / lib / "include" for lib in ("cublas", "cusparse", "cusolver", "curand")]
-    paths = [str(p) for p in includes if p.is_dir()]
-    if os.environ.get("CPATH"):
-        paths.append(os.environ["CPATH"])
-    if paths:
-        os.environ["CPATH"] = os.pathsep.join(paths)
-
     print(f"PointNet2 {REVISION}, torch {torch.__version__}, CUDA_HOME={cuda}, sm_89", flush=True)
+    configure_headers(cuda, Path(torch.__file__).resolve().parent.parent / "nvidia")
     with tempfile.TemporaryDirectory(dir=SETUP, prefix="pointnet2-build-") as tmp:
         work = Path(tmp)
         prepare(SOURCE, work / "src")
