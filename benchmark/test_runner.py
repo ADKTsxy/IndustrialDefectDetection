@@ -112,6 +112,8 @@ class TestRunner(unittest.TestCase):
             gt = np.zeros((32, 32), dtype=np.uint8)
             gt[2:5, 18:25] = 255
             write_sample(self.root/"bagel"/group, str(i), rgb, xyz, gt if i == 3 else None)
+        # This synthetic checkpoint is created before run_class seeds the model.
+        torch.manual_seed(0)
         fusion = FeatureFusionBlock(3, 3)
         torch.save({"model": fusion.state_dict()}, config.fusion_module_path)
         self.assertIn("model", load_checkpoint(config.fusion_module_path))
