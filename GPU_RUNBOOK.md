@@ -43,6 +43,8 @@ python -B scripts/build_pointnet2.py
 
 确认构建和加载通过后，用 `python -m pip install --no-index --no-deps` 加上本次打印的完整 wheel 路径安装到当前环境。不要用通配符混选旧版本。在空闲且允许使用的单卡上另行验证 FPS 和 gather 数值。KNN_CUDA 需单独检查兼容性。
 
+在仓库根目录用 `python -B scripts/check_pointnet2.py --gpu 1` 检查物理卡 1。脚本按 UUID 限定单卡，检测到已有计算进程或利用率非零时跳过，不自动换卡。检查不能预留 GPU。脚本调用 M3DM 的 fps，用 8 个合成点逐项核对 6 个采样索引和坐标，不加载模型或数据。通过标志为 `POINTNET2 GPU FPS AND GATHER PASSED`。
+
 ```bash
 python -m pip install https://github.com/unlimblue/KNN_CUDA/releases/download/0.2/KNN_CUDA-0.2-py3-none-any.whl
 python -m pip check
