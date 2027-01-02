@@ -27,7 +27,7 @@ from setuptools import setup
 from torch.utils.cpp_extension import BuildExtension, CUDAExtension
 
 setup(name="KNN_CUDA", version="{version}", packages=["knn_cuda"], install_requires=["torch"],
-      ext_modules=[CUDAExtension("knn_cuda._knn", ["knn.cpp", "knn.cu"],
+      ext_modules=[CUDAExtension("knn_cuda._knn", ["knn_bindings.cpp", "knn.cu"],
                                  extra_compile_args={{"cxx": ["-O2"], "nvcc": ["-DCUDA_HAS_FP16=1"]}})],
       cmdclass={{"build_ext": BuildExtension}})
 """
@@ -72,7 +72,8 @@ def prepare(repo, dest):
     cpp = cpp.replace("    return {dist.slice", "    C10_CUDA_KERNEL_LAUNCH_CHECK();\n    return {dist.slice")
     if GUARDS not in cpp or "C10_CUDA_KERNEL_LAUNCH_CHECK();" not in cpp:
         raise SystemExit("KNN binding adaptation failed")
-    (dest / "knn.cpp").write_text(cpp, encoding="utf-8")
+    # BuildExtension strips both source suffixes when naming Ninja objects.
+    (dest / "knn_bindings.cpp").write_text(cpp, encoding="utf-8")
     (dest / "knn.cu").write_bytes(files["csrc/cuda/knn.cu"])
     (dest / "setup.py").write_text(BUILD.format(version=VERSION), encoding="ascii")
 
