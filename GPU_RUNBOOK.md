@@ -45,9 +45,22 @@ python -B scripts/build_pointnet2.py
 
 在仓库根目录用 `python -B scripts/check_pointnet2.py --gpu 1` 检查物理卡 1。脚本按 UUID 限定单卡，检测到已有计算进程或利用率非零时跳过，不自动换卡。检查不能预留 GPU。脚本调用 M3DM 的 fps，用 8 个合成点逐项核对 6 个采样索引和坐标，不加载模型或数据。通过标志为 `POINTNET2 GPU FPS AND GATHER PASSED`。
 
+### KNN_CUDA 源码构建与分组检查
+
+2027-01-01 原版 0.2 wheel 下载地址返回 404。改用 [unique1i/knn_cuda 的固定提交](https://github.com/unique1i/knn_cuda/tree/8b21dbfc86988f56588a5ed8ca3cc354122c5656)。其 knn.cpp 和 knn.cu 与 619617b 对比无差异，无法证明与历史 wheel 完全一致。保留原 CUDA 文件和 Python 的索引转换，更新 C++ 接口、增加尺寸检查，把即时编译改成预先编译。本地版本为 0.2+m3dm.8b21dbf.1。该扩展针对 Linux x86_64、PyTorch cu126 和 sm_89，在自己的环境中使用。
+
+已有源码时跳过克隆。脚本仅从 Git 对象库读取四个指定文件并核对对象编号，不需要检出工作树，不运行第三方 setup.py 或仓库内的 ninja。与 PointNet2 共用工具链配置，隐藏 GPU 并限制编译并发。构建成功后打印路径及 SHA256，尚未安装。
+
 ```bash
-python -m pip install https://github.com/unlimblue/KNN_CUDA/releases/download/0.2/KNN_CUDA-0.2-py3-none-any.whl
+git clone --no-checkout https://github.com/unique1i/knn_cuda.git "$HOME/m3dm_setup/KNN_CUDA"
+python -B scripts/build_knn.py
+```
+
+看到 `KNN_CUDA WHEEL BUILD AND LOAD PASSED` 后核对安装包路径和 SHA256，使用 `python -m pip install --no-index --no-deps` 加该完整路径安装。确认物理卡 1 可用后再运行以下单卡测试。它会检查 1 和 128 个近邻、N=k、平距时的顺序、索引和中心化坐标，成功标志为 `KNN_CUDA AND M3DM GROUP PASSED`。最后一条权重检查需要三份文件已经到位。
+
+```bash
 python -m pip check
+python -B scripts/check_knn.py --gpu 1
 python benchmark/check_weights.py --weights-only
 ```
 

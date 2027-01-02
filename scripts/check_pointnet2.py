@@ -37,8 +37,8 @@ def check_fps(fps, device):
     print("Gather coordinates match exactly.")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def select_gpu(description):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--gpu", type=int, required=True, help="Physical index shown by nvidia-smi")
     args = parser.parse_args()
     if args.gpu < 0:
@@ -52,6 +52,11 @@ def main():
     os.environ.update(CUDA_VISIBLE_DEVICES=uuid, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1",
                       OPENBLAS_NUM_THREADS="1")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "M3DM"))
+    return args.gpu, uuid
+
+
+def main():
+    gpu, uuid = select_gpu(__doc__)
     import torch
     from models.models import fps
 
@@ -63,7 +68,7 @@ def main():
         require_idle(uuid)
         if torch.cuda.device_count() != 1:
             raise SystemExit("Expected exactly one visible CUDA device.")
-        print(f"Physical GPU {args.gpu} -> cuda:0 ({torch.cuda.get_device_name(0)})")
+        print(f"Physical GPU {gpu} -> cuda:0 ({torch.cuda.get_device_name(0)})")
         print("Extension:", _ext.__file__)
         check_fps(fps, torch.device("cuda:0"))
     print("POINTNET2 GPU FPS AND GATHER PASSED")

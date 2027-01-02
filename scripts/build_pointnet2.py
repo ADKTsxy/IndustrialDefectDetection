@@ -78,7 +78,7 @@ def configure_headers(cuda, nvidia):
     print("CUDA header check passed:", *paths, sep="\n  ", flush=True)
 
 
-def main():
+def configure_build(label):
     os.environ.update(CUDA_VISIBLE_DEVICES="", TORCH_CUDA_ARCH_LIST="8.9", MAX_JOBS="1",
                       OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
     cuda = Path(os.environ.get("CUDA_HOME") or Path.home() / "miniconda3/envs/m3dm-cuda126")
@@ -89,8 +89,12 @@ def main():
 
     if torch.version.cuda != "12.6" or not (cuda / "bin/nvcc").is_file() or not is_ninja_available():
         raise SystemExit("Check PyTorch cu126, CUDA_HOME/bin/nvcc and Ninja in the m3dm environment.")
-    print(f"PointNet2 {REVISION}, torch {torch.__version__}, CUDA_HOME={cuda}, sm_89", flush=True)
+    print(f"{label}, torch {torch.__version__}, CUDA_HOME={cuda}, sm_89", flush=True)
     configure_headers(cuda, Path(torch.__file__).resolve().parent.parent / "nvidia")
+
+
+def main():
+    configure_build(f"PointNet2 {REVISION}")
     with tempfile.TemporaryDirectory(dir=SETUP, prefix="pointnet2-build-") as tmp:
         work = Path(tmp)
         prepare(SOURCE, work / "src")
